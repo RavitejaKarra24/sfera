@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import CoreAudio
 import Foundation
@@ -124,6 +125,109 @@ enum Devices {
          kAudioDeviceTransportTypeAirPlay].contains(transport(device))
     }
 
+    /// Speakers you don't wear: the Mac's own speakers and a display's (HDMI/DisplayPort).
+    /// Sfera renders for headphones, so these are where it ends up when headphones go
+    /// away, not where it goes when headphones are connected. The built-in headphone jack
+    /// (data source 'hdpn') is not one of them.
+    static func isSpeakerOutput(_ device: AudioDeviceID) -> Bool {
+        switch transport(device) {
+        case kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeDisplayPort: return true
+        case kAudioDeviceTransportTypeBuiltIn:
+            if let source = uint32(device, kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeOutput) {
+                return source != fourCC("hdpn")
+            }
+            return !name(device).localizedCaseInsensitiveContains("headphone")
+        default: return false
+        }
+    }
+
+    static func fourCC(_ s: String) -> UInt32 { s.utf8.reduce(0) { $0 << 8 | UInt32($1) } }
+
+    static func transportName(_ device: AudioDeviceID) -> String {
+        switch transport(device) {
+        case kAudioDeviceTransportTypeBuiltIn:
+            channels(device, scope: kAudioObjectPropertyScopeOutput) == 0 ? "built-in"
+                : isSpeakerOutput(device) ? "built-in speakers" : "built-in headphones"
+        case kAudioDeviceTransportTypeUSB: "USB"
+        case kAudioDeviceTransportTypeBluetooth: "Bluetooth"
+        case kAudioDeviceTransportTypeBluetoothLE: "Bluetooth LE"
+        case kAudioDeviceTransportTypeHDMI: "HDMI"
+        case kAudioDeviceTransportTypeDisplayPort: "DisplayPort"
+        case kAudioDeviceTransportTypeAirPlay: "AirPlay"
+        case kAudioDeviceTransportTypeVirtual: "virtual"
+        case kAudioDeviceTransportTypeAggregate: "aggregate"
+        case kAudioDeviceTransportTypeThunderbolt: "Thunderbolt"
+        default: "other"
+        }
+    }
+
+    /// "FIIO KA13 (USB, 48000 Hz)" for log lines.
+    static func describe(_ device: AudioDeviceID) -> String {
+        let rate = nominalRate(device)
+        return "\(name(device)) (\(transportName(device))\(rate > 0 ? ", \(Int(rate)) Hz" : "")\(isAlive(device) ? "" : ", not alive"))"
+    }
+
+    // MARK: Who is playing
+
+    struct Player: Equatable, Sendable {
+        let pid: pid_t
+        let name: String
+        /// Output devices its IO runs on.
+        let devices: [AudioDeviceID]
+    }
+
+    static func processObjects() -> [AudioObjectID] { objects(system, kAudioHardwarePropertyProcessObjectList) }
+
+    /// Apps whose audio output is running now and where to (Sfera itself left out).
+    /// Slow (≈ 8 ms: one query per process), so never on the main thread.
+    static func playingProcesses() -> [Player] {
+        let me = ProcessInfo.processInfo.processIdentifier
+        return processObjects().compactMap { process in
+            guard uint32(process, kAudioProcessPropertyIsRunningOutput) == 1,
+                  let pid = uint32(process, kAudioProcessPropertyPID).map({ pid_t(bitPattern: $0) }), pid > 0, pid != me
+            else { return nil }
+            let name = NSRunningApplication(processIdentifier: pid)?.localizedName
+                ?? string(process, kAudioProcessPropertyBundleID) ?? "pid \(pid)"
+            return Player(pid: pid, name: name, devices: objects(process, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput))
+        }.sorted { $0.name < $1.name }
+    }
+
+    /// Reads `device`'s input directly (not through Sfera's aggregate) for `seconds` and
+    /// returns the peak, or nil if it couldn't be read. Tells "the player sends silence"
+    /// apart from "BlackHole carries sound but Sfera's route reads silence". Blocks.
+    static func directInputPeak(_ device: AudioDeviceID, seconds: Double) -> Float? {
+        final class Peak: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Float = 0
+            private(set) var cycles = 0
+            func raise(_ x: Float) { lock.lock(); value = max(value, x.isFinite ? x : 0); cycles += 1; lock.unlock() }
+            var result: (Float, Int) { lock.lock(); defer { lock.unlock() }; return (value, cycles) }
+        }
+        let peak = Peak()
+        var proc: AudioDeviceIOProcID?
+        let status = AudioDeviceCreateIOProcIDWithBlock(&proc, device, DispatchQueue(label: "dev.sfera.check", qos: .userInitiated)) { _, input, _, output, _ in
+            var p: Float = 0
+            for buffer in UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input)) {
+                guard let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                var m: Float = 0
+                vDSP_maxmgv(data, 1, &m, vDSP_Length(Int(buffer.mDataByteSize) / MemoryLayout<Float>.size))
+                p = max(p, m)
+            }
+            // Add nothing to what BlackHole carries.
+            for buffer in UnsafeMutableAudioBufferListPointer(output) {
+                if let d = buffer.mData { memset(d, 0, Int(buffer.mDataByteSize)) }
+            }
+            peak.raise(p)
+        }
+        guard status == noErr, let proc else { return nil }
+        defer { AudioDeviceDestroyIOProcID(device, proc) }
+        guard AudioDeviceStart(device, proc) == noErr else { return nil }
+        Thread.sleep(forTimeInterval: seconds)
+        AudioDeviceStop(device, proc)
+        let (value, cycles) = peak.result
+        return cycles > 0 ? value : nil
+    }
+
     static func physicalOutputs() -> [AudioDeviceID] { all().filter(isPhysicalOutput) }
 
     // MARK: Default output
@@ -238,6 +342,16 @@ enum Devices {
     static func onAliveChange(_ device: AudioDeviceID, _ h: @escaping @Sendable () -> Void) -> Listener? {
         Listener(object: device, selector: kAudioDevicePropertyDeviceIsAlive, handler: h)
     }
+    /// The device missed an IO deadline (a dropout).
+    static func onOverload(_ device: AudioDeviceID, _ h: @escaping @Sendable () -> Void) -> Listener? {
+        Listener(object: device, selector: kAudioDeviceProcessorOverload, handler: h)
+    }
+    static func onProcessListChange(_ h: @escaping @Sendable () -> Void) -> Listener? {
+        Listener(object: system, selector: kAudioHardwarePropertyProcessObjectList, handler: h)
+    }
+    static func onRunningOutputChange(_ process: AudioObjectID, _ h: @escaping @Sendable () -> Void) -> Listener? {
+        Listener(object: process, selector: kAudioProcessPropertyIsRunningOutput, handler: h)
+    }
 
     // MARK: Process objects
 
@@ -288,31 +402,5 @@ enum LoopbackLayout {
             if status != noErr { ok = false }
         }
         return ok
-    }
-}
-
-/// A few lines per session about routing, in ~/Library/Logs/Sfera.log (kept under 256 KB).
-/// Never written from the audio thread.
-enum Log {
-    private static let queue = DispatchQueue(label: "dev.sfera.log", qos: .utility)
-    static let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Sfera.log")
-    nonisolated(unsafe) private static let formatter = ISO8601DateFormatter()
-
-    static func write(_ message: String) {
-        let line = "\(formatter.string(from: Date())) \(message)\n"
-        queue.async {
-            let fm = FileManager.default
-            if let size = try? fm.attributesOfItem(atPath: url.path)[.size] as? Int, size > 256 * 1024 {
-                try? fm.removeItem(at: url)
-            }
-            if !fm.fileExists(atPath: url.path) {
-                try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                fm.createFile(atPath: url.path, contents: nil)
-            }
-            guard let handle = try? FileHandle(forWritingTo: url) else { return }
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: Data(line.utf8))
-        }
     }
 }

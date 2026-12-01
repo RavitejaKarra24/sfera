@@ -14,6 +14,9 @@ BIN="$(swift build -c release --show-bin-path)/Sfera"
 echo "▸ engine equivalence + CPU vs the previous engine (Bench/)"
 Bench/run.sh
 
+echo "▸ engine fault recovery (NaN / overflow in, sound again after)"
+"$BIN" --fault-probe
+
 # Hardware probes need BlackHole, microphone permission and a normal (unrestricted) session.
 not_passed=()
 probe() {

@@ -8,6 +8,9 @@ CONFIG="${1:-release}"
 APP="$ROOT/Sfera.app"
 BUNDLE_ID="dev.sfera.renderer"
 VERSION="1.0.0"
+# The commit the app was built from, in every launch line of ~/Library/Logs/Sfera.log.
+COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+if [ -n "$(git -C "$ROOT" status --porcelain -- Sources Package.swift 2>/dev/null)" ]; then COMMIT="$COMMIT+changes"; fi
 
 echo "▸ building ($CONFIG)"
 swift build -c "$CONFIG"
@@ -45,6 +48,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>SferaCommit</key><string>${COMMIT}</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
   <key>NSHighResolutionCapable</key><true/>

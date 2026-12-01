@@ -18,6 +18,8 @@ enum Probe {
         }
         if args.contains("--surround-probe") { surroundProbe(); return true }
         if args.contains("--tap-probe") { tapProbe(); return true }
+        if args.contains("--fault-probe") { exit(faultProbe() ? 0 : 1) }
+        if args.contains("--devices-probe") { devicesProbe(); return true }
         if args.contains("--route-probe") { MainActor.assumeIsolated { routeProbe() }; return true }
         if let seconds = value("--watch-probe") { MainActor.assumeIsolated { watchProbe(seconds: Double(seconds) ?? 20) }; return true }
         if let seconds = value("--cpu-probe") { cpuProbe(seconds: Double(seconds) ?? 10); return true }
@@ -191,7 +193,11 @@ enum Probe {
     static func routeProbe() {
         guard let loop = Devices.loopback() else { print("route-probe: no BlackHole installed"); exit(2) }
         guard let original = Devices.defaultOutput() else { print("route-probe: no default output"); exit(2) }
-        let real = Devices.isPhysicalOutput(original) ? original : Devices.physicalOutputs().first
+        // Where Sfera will play: the Mac's output unless that's a speaker and headphones are
+        // connected (Sfera prefers what you wear).
+        let wearable = Devices.physicalOutputs().first { !Devices.isSpeakerOutput($0) }
+        let real = Devices.isPhysicalOutput(original) && !Devices.isSpeakerOutput(original) ? original
+            : wearable ?? (Devices.isPhysicalOutput(original) ? original : Devices.physicalOutputs().first)
         guard let real else { print("route-probe: no output device"); exit(2) }
         let loopVolume = Devices.volumeScalar(loop)
         func restore() {
@@ -247,6 +253,68 @@ enum Probe {
         restore()
         print(failures == 0 ? "route-probe: all steps passed" : "route-probe: \(failures) step(s) FAILED (see ~/Library/Logs/Sfera.log)")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    // MARK: Devices (read-only)
+
+    /// What Sfera sees, without changing anything: each device and how the output policy
+    /// classes it, which apps play where, and BlackHole read directly for half a second
+    /// (what the health monitor compares Sfera's own reading against).
+    static func devicesProbe() {
+        for d in Devices.all() {
+            let role = Devices.isLoopback(d) ? "loopback" : !Devices.isPhysicalOutput(d) ? "-" : Devices.isSpeakerOutput(d) ? "speaker (fallback only)" : "headphones/DAC"
+            print("devices-probe: \(Devices.describe(d)) · \(role)\(d == Devices.defaultOutput() ? " · Mac output" : "")")
+        }
+        print("devices-probe: playing: \(PlayerWatch.describe(Devices.playingProcesses()))")
+        if let loop = Devices.loopback() {
+            print("devices-probe: \(Devices.name(loop)) read directly: \(Devices.directInputPeak(loop, seconds: 0.5).map(LogFormat.db) ?? "unreadable")")
+        }
+    }
+
+    // MARK: Engine faults
+
+    /// Feeds both renderers sound, then NaN, then huge values (enough to overflow the
+    /// filters to Inf), then sound again, and checks the output stays finite and comes back.
+    /// Before the guard, a poisoned filter kept the output silent until Sfera was restarted.
+    static func faultProbe() -> Bool {
+        var ok = true
+        for renderer in Renderer.allCases {
+            for channels in [2, 16] {
+                var settings = LiveSettings()
+                settings.renderer = renderer
+                settings.renderMode = .far
+                let sp = Spatializer(sampleRate: 48000, channels: channels, settings: settings, maxFrames: 512)
+                let outL = UnsafeMutablePointer<Float>.allocate(capacity: 512), outR = UnsafeMutablePointer<Float>.allocate(capacity: 512)
+                defer { outL.deallocate(); outR.deallocate() }
+                var phase = 0.0
+                /// Runs `blocks` blocks of `fill` and returns the last block's output peak (NaN if any sample wasn't finite).
+                func run(_ blocks: Int, _ fill: (Int) -> Float) -> Float {
+                    var peak: Float = 0
+                    for _ in 0..<blocks {
+                        for ch in 0..<channels { for i in 0..<512 { sp.inputs[ch][i] = fill(i) } }
+                        sp.process(frames: 512, outL: outL, outR: outR)
+                        peak = 0
+                        for i in 0..<512 {
+                            guard outL[i].isFinite, outR[i].isFinite else { return .nan }
+                            peak = max(peak, abs(outL[i]), abs(outR[i]))
+                        }
+                    }
+                    return peak
+                }
+                let tone: (Int) -> Float = { _ in phase += 2 * .pi * 440 / 48000; return Float(0.2 * sin(phase)) }
+                let before = run(200, tone)
+                let nan = run(4, { $0 % 7 == 0 ? .nan : 0.2 })
+                let afterNaN = run(200, tone)
+                let huge = run(20, { $0 % 2 == 0 ? 3e38 : -3e38 })
+                let afterHuge = run(200, tone)
+                let pass = before > 0.01 && nan.isFinite && huge.isFinite && afterNaN > 0.01 && afterHuge > 0.01
+                print(String(format: "fault-probe: %@ %2d ch · before %@ · NaN in %@ → after %@ · ±3e38 in %@ → after %@ · DSP resets %d · NaN input blocks %d · %@",
+                             renderer.label, channels, LogFormat.db(before), LogFormat.db(nan), LogFormat.db(afterNaN),
+                             LogFormat.db(huge), LogFormat.db(afterHuge), sp.faults, sp.inputFaults, pass ? "ok" : "FAILED"))
+                ok = ok && pass
+            }
+        }
+        return ok
     }
 
     // MARK: System tap

@@ -49,6 +49,36 @@ public final class Spatializer: @unchecked Sendable {
     /// No signal for a while; the chain is asleep.
     public var isDormant: Bool { dormantFlag.load(ordering: .relaxed) }
 
+    // Health (audio thread writes, the app's monitor reads).
+    private let inHoldBits = Atomic<UInt32>(0)
+    private let outHoldBits = Atomic<UInt32>(0)
+    private let faultCount = Atomic<Int>(0)
+    private let inputFaultCount = Atomic<Int>(0)
+    /// Times the output went NaN/Inf and the whole chain was reset (it would otherwise stay
+    /// silent until the session was rebuilt).
+    public var faults: Int { faultCount.load(ordering: .relaxed) }
+    /// Blocks whose input carried NaN/Inf (zeroed before processing).
+    public var inputFaults: Int { inputFaultCount.load(ordering: .relaxed) }
+
+    /// Highest input and output peak since the last call (0 = digital silence).
+    public func takePeaks() -> (input: Float, output: Float) {
+        (Float(bitPattern: inHoldBits.exchange(0, ordering: .relaxed)),
+         Float(bitPattern: outHoldBits.exchange(0, ordering: .relaxed)))
+    }
+
+    /// Raises a peak hold. Non-negative floats order like their bit patterns.
+    @inline(__always)
+    private static func raise(_ hold: borrowing Atomic<UInt32>, _ value: Float) {
+        guard value > 0, value.isFinite else { return }
+        let bits = value.bitPattern
+        var current = hold.load(ordering: .relaxed)
+        while bits > current {
+            let (exchanged, original) = hold.compareExchange(expected: current, desired: bits, ordering: .relaxed)
+            if exchanged { return }
+            current = original
+        }
+    }
+
     private let pending = OSAllocatedUnfairLock<LiveSettings?>(initialState: nil)
     private var settings: LiveSettings
 
@@ -234,7 +264,14 @@ public final class Spatializer: @unchecked Sendable {
         var peak: Float = 0
         var mask: UInt32 = 0
         for ch in 0..<channelCount {
-            var p: Float = 0
+            var p: Float = 0, sum: Float = 0
+            vDSP_sve(inputs[ch], 1, &sum, n)
+            if !sum.isFinite {
+                // NaN/Inf from the source would poison every filter downstream.
+                let x = inputs[ch]
+                for i in 0..<frames where !x[i].isFinite { x[i] = 0 }
+                inputFaultCount.add(1, ordering: .relaxed)
+            }
             vDSP_maxmgv(inputs[ch], 1, &p, n)
             peak = max(peak, p)
             if adaptive {
@@ -243,6 +280,7 @@ public final class Spatializer: @unchecked Sendable {
             }
         }
         inPeakBits.store(peak.bitPattern, ordering: .relaxed)
+        Self.raise(inHoldBits, peak)
         maskBits.store(mask, ordering: .relaxed)
         surround = mask & ~UInt32(0b11) != 0
         clock += frames
@@ -497,10 +535,23 @@ public final class Spatializer: @unchecked Sendable {
         limiter.transparent = spatialTarget == 0 && crossfade < 1e-4 && gain <= 1
         limiter.process(outL, outR, frames: frames)
 
+        // A NaN or Inf anywhere in the chain (a filter or the room's feedback) would stay in
+        // its state and the output would be silent or garbage until the session was rebuilt.
+        // Reset everything to the state silence leaves and play this block as silence.
+        var sl: Float = 0, sr: Float = 0
+        vDSP_sve(outL, 1, &sl, n)
+        vDSP_sve(outR, 1, &sr, n)
+        if !(sl + sr).isFinite {
+            faultCount.add(1, ordering: .relaxed)
+            wake(target: target, spatialTarget: spatialTarget)
+            vDSP_vclr(outL, 1, n); vDSP_vclr(outR, 1, n)
+        }
+
         var pl: Float = 0, pr: Float = 0
         vDSP_maxmgv(outL, 1, &pl, n)
         vDSP_maxmgv(outR, 1, &pr, n)
         outPeakBits.store(max(pl, pr).bitPattern, ordering: .relaxed)
+        Self.raise(outHoldBits, max(pl, pr))
     }
 
     private static func headIndex(_ renderer: Renderer) -> Int { renderer == .classic ? 0 : 1 }

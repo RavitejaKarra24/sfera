@@ -75,6 +75,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         refined.target = self
         refined.state = model.settings.renderer == .refined ? .on : .off
         menu.addItem(.separator())
+        menu.addItem(withTitle: "Log a Problem Now", action: #selector(logProblem), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Show Log", action: #selector(showLog), keyEquivalent: "").target = self
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Sfera", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         // Attach the menu only for this click, so a left click keeps opening the panel.
         item.menu = menu
@@ -84,6 +87,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func toggleOn() { model.setOn(!model.wantsOn) }
     @objc private func toggleSpatial() { model.toggleSpatial() }
+    /// Writes a snapshot of everything Sfera knows into the log, marked, so the moment you
+    /// heard a problem can be found later.
+    @objc private func logProblem() { model.logProblem() }
+    @objc private func showLog() {
+        Log.flush()
+        NSWorkspace.shared.open(Log.url)
+    }
     @objc private func toggleRenderer() { model.settings.renderer = model.settings.renderer == .classic ? .refined : .classic }
 
     // MARK: Popover

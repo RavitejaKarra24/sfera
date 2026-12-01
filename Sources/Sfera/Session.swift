@@ -38,6 +38,7 @@ final class Session: @unchecked Sendable {
         /// Aggregate output streams that belong to the headphones.
         let outputStreams: Int
         let callbacks = Atomic<Int>(0)
+        let overloads = Atomic<Int>(0)
         let outL: UnsafeMutablePointer<Float>, outR: UnsafeMutablePointer<Float>
         var probe: ProbeRecorder?
 
@@ -126,11 +127,16 @@ final class Session: @unchecked Sendable {
     let channels: Int
     var spatializer: Spatializer { engine.spatializer }
     var callbacks: Int { engine.callbacks.load(ordering: .relaxed) }
+    /// IO deadlines the aggregate missed (each one is a dropout).
+    var overloads: Int { engine.overloads.load(ordering: .relaxed) }
+    /// Which device's clock drives the session (for the log).
+    let clockedBy: String
 
     private let engine: Engine
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
+    private var overloadListener: Devices.Listener?
     private let queue = DispatchQueue(label: "dev.sfera.io", qos: .userInteractive)
 
     /// Builds the device and starts playing. Throws if any step fails (nothing is left behind).
@@ -144,6 +150,7 @@ final class Session: @unchecked Sendable {
         guard let outputUID = Devices.uid(output) else { throw Failure.coreAudio("read the output device", -1) }
         var channels = 2
         var tap = AudioObjectID(kAudioObjectUnknown)
+        var clock = Devices.name(output)
 
         switch source {
         case .loopback(let loop):
@@ -164,6 +171,7 @@ final class Session: @unchecked Sendable {
             // part the player writes and Sfera reads silence (seen with WH-1000XM5). There
             // BlackHole clocks it and the headphones follow; the stream is re-encoded anyway.
             let loopbackClocks = Devices.isWireless(output)
+            if loopbackClocks { clock = Devices.name(loop) }
             aggregate[kAudioAggregateDeviceMainSubDeviceKey] = loopbackClocks ? loopUID : outputUID
             aggregate[kAudioAggregateDeviceSubDeviceListKey] = [
                 [kAudioSubDeviceUIDKey: outputUID, kAudioSubDeviceDriftCompensationKey: loopbackClocks ? 1 : 0],
@@ -197,6 +205,7 @@ final class Session: @unchecked Sendable {
             throw Failure.coreAudio("create Sfera's audio device", created)
         }
         self.channels = channels
+        clockedBy = clock
         sampleRate = Devices.nominalRate(device) > 0 ? Devices.nominalRate(device) : Devices.nominalRate(output)
         tapID = tap
         aggregateID = device
@@ -220,6 +229,7 @@ final class Session: @unchecked Sendable {
             Self.setStreamUsage(device, proc: proc, scope: kAudioObjectPropertyScopeOutput) { $0 < ownOut }
             let started = AudioDeviceStart(device, proc)
             guard started == noErr else { throw Failure.coreAudio("start playing", started) }
+            overloadListener = Devices.onOverload(device) { [engine] in engine.overloads.add(1, ordering: .relaxed) }
         } catch {
             teardown()
             throw error
@@ -233,6 +243,7 @@ final class Session: @unchecked Sendable {
     func stop() { teardown() }
 
     private func teardown() {
+        overloadListener = nil
         if let procID, aggregateID != kAudioObjectUnknown {
             AudioDeviceStop(aggregateID, procID)
             AudioDeviceDestroyIOProcID(aggregateID, procID)
