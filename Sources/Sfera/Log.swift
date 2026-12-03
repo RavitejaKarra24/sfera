@@ -48,9 +48,10 @@ enum Log {
         f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS Z"
         return f
     }()
+    private static let lockURL = directory.appendingPathComponent(".Sfera.log.lock")
     // Only touched on `queue`.
-    nonisolated(unsafe) private static var handle: FileHandle?
-    nonisolated(unsafe) private static var size = 0
+    nonisolated(unsafe) private static var fd: Int32 = -1
+    nonisolated(unsafe) private static var openedInode: ino_t = 0
 
     static func write(_ area: Area, _ message: String) {
         // Stamp on the caller's thread, so the order and time are when it happened.
@@ -66,35 +67,78 @@ enum Log {
 
     /// Waits until everything written so far is on disk (quit).
     static func flush() {
-        queue.sync { try? handle?.synchronize() }
-    }
-
-    private static func append(_ data: Data) {
-        if handle == nil { open() }
-        if size + data.count > maxBytes { rotate(); open() }
-        guard let handle else { return }
-        do {
-            try handle.write(contentsOf: data)
-            size += data.count
-        } catch {
-            try? handle.close()
-            self.handle = nil
+        queue.sync {
+            if fd >= 0 { _ = Darwin.fsync(fd) }
         }
     }
 
-    private static func open() {
+    /// Coordinates append and rotation across independent processes (e.g. app + probes)
+    /// using an advisory lock, O_APPEND, and inode checks so rotations never drop lines.
+    private static func append(_ data: Data) {
         let fm = FileManager.default
         try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        if !fm.fileExists(atPath: url.path) { fm.createFile(atPath: url.path, contents: nil) }
-        guard let h = try? FileHandle(forWritingTo: url) else { return }
-        size = Int((try? h.seekToEnd()) ?? 0)
-        handle = h
+
+        let lockFD = Darwin.open(lockURL.path, O_CREAT | O_RDWR, 0o644)
+        if lockFD >= 0 { _ = flock(lockFD, LOCK_EX) }
+        defer {
+            if lockFD >= 0 {
+                _ = flock(lockFD, LOCK_UN)
+                Darwin.close(lockFD)
+            }
+        }
+
+        // Reopen if we don't have a descriptor yet or another process rotated the file.
+        var pathStat = stat()
+        let pathExists = stat(url.path, &pathStat) == 0
+        if fd >= 0, (!pathExists || pathStat.st_ino != openedInode) {
+            Darwin.close(fd)
+            fd = -1
+            openedInode = 0
+        }
+        if fd < 0 { openFile() }
+        guard fd >= 0 else { return }
+
+        var st = stat()
+        if fstat(fd, &st) == 0, Int(st.st_size) + data.count > maxBytes {
+            rotate()
+            openFile()
+        }
+        guard fd >= 0 else { return }
+
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var remaining = raw.count
+            var offset = 0
+            while remaining > 0 {
+                let written = Darwin.write(fd, base.advanced(by: offset), remaining)
+                if written <= 0 {
+                    if written < 0 && errno == EINTR { continue }
+                    Darwin.close(fd)
+                    fd = -1
+                    openedInode = 0
+                    break
+                }
+                offset += written
+                remaining -= written
+            }
+        }
+    }
+
+    private static func openFile() {
+        let descriptor = Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        guard descriptor >= 0 else { return }
+        var st = stat()
+        openedInode = fstat(descriptor, &st) == 0 ? st.st_ino : 0
+        fd = descriptor
     }
 
     /// Sfera.log → Sfera.1.log → Sfera.2.log; the oldest is dropped.
     private static func rotate() {
-        try? handle?.close()
-        handle = nil
+        if fd >= 0 {
+            Darwin.close(fd)
+            fd = -1
+            openedInode = 0
+        }
         let fm = FileManager.default
         func numbered(_ i: Int) -> URL { directory.appendingPathComponent("Sfera.\(i).log") }
         try? fm.removeItem(at: numbered(keep))

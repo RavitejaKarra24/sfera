@@ -4,6 +4,7 @@ import CoreAudio
 import Observation
 import SferaCore
 import ServiceManagement
+import Synchronization
 
 /// Listens to everything the Mac plays and spatialises it for headphones.
 ///
@@ -48,6 +49,7 @@ final class Controller {
             persist()
             guard oldValue != useLoopback else { return }
             Log.write(.user, "BlackHole route: \(useLoopback ? "on" : "off")")
+            if useLoopback { failedLoopbackUID = nil; loopbackFailures = 0 }
             if wantsOn { restart("the BlackHole switch changed") }
         }
     }
@@ -58,11 +60,14 @@ final class Controller {
     private(set) var route: Route = .none
     private(set) var outputName: String?
     private(set) var loopbackName: String?
+    /// Name of the loopback device the running session actually reads (may differ from best available).
+    private(set) var activeLoopbackName: String?
     /// What is arriving: "Atmos", "7.1", "5.1", "3.1" or "Stereo".
     private(set) var incoming = "Stereo"
     private(set) var activeChannels: UInt32 = 0
     private(set) var receiving = false
     private(set) var everReceived = false
+    private(set) var tapSilenceHint = false
     private(set) var microphoneDenied = false
     /// You picked a real output while on BlackHole: stay stereo until BlackHole is picked again.
     private(set) var loopbackDeclined = false
@@ -70,6 +75,7 @@ final class Controller {
     /// Output level 0…1, only updated while the panel is open.
     private(set) var level: Float = 0
     var errorMessage: String?
+    private(set) var loginErrorMessage: String?
 
     /// The panel is on screen: meters run at 20 Hz; otherwise nothing ticks but the watchdog.
     /// Which page of the panel is showing (UI only, not persisted).
@@ -87,16 +93,24 @@ final class Controller {
     var sessionInputPeak: Float { session?.spatializer.inputPeak ?? 0 }
     @ObservationIgnored private var listeners: [Devices.Listener] = []
     @ObservationIgnored private var routeListeners: [Devices.Listener] = []
+    @ObservationIgnored private var dataSourceListeners: [AudioDeviceID: Devices.Listener] = [:]
+    @ObservationIgnored private var knownSpeakerState: [AudioDeviceID: Bool] = [:]
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var lastCallbacks = 0
     @ObservationIgnored private var stalledTicks = 0
     @ObservationIgnored private var lastAudio = Date.distantPast
     @ObservationIgnored private var startedAt = Date.distantPast
-    @ObservationIgnored private var restarting = false
     /// Builds and tears down sessions, in order, off the main thread.
     @ObservationIgnored private let routing = DispatchQueue(label: "dev.sfera.routing", qos: .userInitiated)
     /// Bumped by every teardown; a session that finishes opening for an older one is discarded.
     @ObservationIgnored private var generation = 0
+    private final class AtomicInt: @unchecked Sendable {
+        private let value = Atomic<Int>(0)
+        func store(_ v: Int) { value.store(v, ordering: .releasing) }
+        func load() -> Int { value.load(ordering: .acquiring) }
+    }
+    /// Cross-thread mirror of `generation` so stale builds are skipped before creating Core Audio I/O.
+    @ObservationIgnored private let activeGeneration = AtomicInt()
     /// A session is being built on `routing`.
     @ObservationIgnored private var opening = false
     @ObservationIgnored private var openingSince = Date.distantPast
@@ -104,8 +118,10 @@ final class Controller {
     @ObservationIgnored private var outputChangedWhileOpening = false
     /// Opening has taken more than a few seconds (usually a permission prompt).
     private(set) var openingSlow = false
-    /// The watchdog stopped a dead session and is waiting to try again.
+    /// The watchdog stopped a dead session (or an initial open failed) and is waiting to try again.
     private(set) var waitingToRetry = false
+    private enum RetryReason: Equatable { case none, initialOpen, audioStopped }
+    @ObservationIgnored private var retryReason: RetryReason = .none
     @ObservationIgnored private var nextAttempt = Date.distantPast
     /// Consecutive watchdog restarts without a healthy session in between.
     @ObservationIgnored private var watchdogRestarts = 0
@@ -113,8 +129,19 @@ final class Controller {
     static let retryDelays: [TimeInterval] = [3, 10, 30]
     @ObservationIgnored private var lastStatusLog = Date.distantPast
     @ObservationIgnored private var persisting = true
+    /// In-memory recovery/preference state for non-persisting controllers (probes), so they
+    /// never touch or corrupt the live app's UserDefaults.
+    @ObservationIgnored private var localRestoreUID: String?
+    @ObservationIgnored private var localRestoreVolume: Devices.VolumeState?
+    @ObservationIgnored private var localPreferredUID: String?
+    /// Pre-Sfera rates/layout to restore when leaving loopback (Off / Quit / tap handoff).
+    @ObservationIgnored private var priorDeviceProperties: Session.DeviceProperties?
     /// BlackHole routes that failed in a row; the first failure is retried before stereo.
     @ObservationIgnored private var loopbackFailures = 0
+    /// UID of the loopback device that failed twice and fell back to tap, so unrelated device
+    /// events don't keep interrupting working stereo to reopen the same failing device.
+    @ObservationIgnored private var failedLoopbackUID: String?
+    @ObservationIgnored private var revertingOpenAtLogin = false
 
     // Diagnostics: see `Log`. None of this runs on the audio thread.
     @ObservationIgnored private let playerWatch = PlayerWatch()
@@ -142,6 +169,7 @@ final class Controller {
         var beatCycles = 0
         var faults = 0, inputFaults = 0
         var overloadsLogged = 0
+        var droppedOutputsLogged = 0
         var lastOverloadLog = Date.distantPast
         var checking = false
         var nextCheck = Date.distantPast
@@ -187,6 +215,77 @@ final class Controller {
         d.set(useLoopback, forKey: Key.loopback)
     }
 
+    // MARK: - Recovery & preference storage (persisted for app, in-memory for probes)
+
+    private func savedRestoreUID() -> String? {
+        persisting ? UserDefaults.standard.string(forKey: Key.restore) : localRestoreUID
+    }
+
+    private func setSavedRestoreUID(_ uid: String?) {
+        if persisting {
+            if let uid { UserDefaults.standard.set(uid, forKey: Key.restore) }
+            else { UserDefaults.standard.removeObject(forKey: Key.restore) }
+        } else {
+            localRestoreUID = uid
+        }
+    }
+
+    private func savedRestoreVolume() -> Devices.VolumeState? {
+        guard persisting else { return localRestoreVolume }
+        let d = UserDefaults.standard
+        if let data = d.data(forKey: Key.restoreVolume),
+           let state = try? JSONDecoder().decode(Devices.VolumeState.self, from: data) {
+            return state
+        }
+        // Backwards compatibility with older float-only recovery records.
+        if d.object(forKey: Key.restoreVolume) is NSNumber, let loop = Devices.loopback(), let uid = Devices.uid(loop) {
+            let v = d.float(forKey: Key.restoreVolume)
+            var state = Devices.VolumeState(uid: uid)
+            state.output.volumes[kAudioObjectPropertyElementMain] = v
+            state.input.volumes[kAudioObjectPropertyElementMain] = v
+            return state
+        }
+        return nil
+    }
+
+    private func setSavedRestoreVolume(_ state: Devices.VolumeState?) {
+        if persisting {
+            let d = UserDefaults.standard
+            if let state, let data = try? JSONEncoder().encode(state) {
+                d.set(data, forKey: Key.restoreVolume)
+            } else {
+                d.removeObject(forKey: Key.restoreVolume)
+            }
+        } else {
+            localRestoreVolume = state
+        }
+    }
+
+    private func savedPreferredUID() -> String? {
+        persisting ? UserDefaults.standard.string(forKey: Key.preferred) : localPreferredUID
+    }
+
+    private func setSavedPreferredUID(_ uid: String?) {
+        if persisting {
+            if let uid { UserDefaults.standard.set(uid, forKey: Key.preferred) }
+            else { UserDefaults.standard.removeObject(forKey: Key.preferred) }
+        } else {
+            localPreferredUID = uid
+        }
+    }
+
+    private func bumpGeneration() -> Int {
+        generation += 1
+        activeGeneration.store(generation)
+        return generation
+    }
+
+    deinit {
+        timer?.invalidate()
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in systemObservers { center.removeObserver(observer) }
+    }
+
     /// App launched.
     func launch() {
         loopbackName = Devices.loopback().map(Devices.name)
@@ -194,6 +293,7 @@ final class Controller {
         for d in Devices.all() where Devices.transport(d) != kAudioDeviceTransportTypeAggregate {
             knownDevices[d] = (Devices.name(d), .distantPast)
         }
+        syncDataSourceListeners()
         lastMacOutput = Devices.defaultOutput()
         listeners = [
             Devices.onDefaultOutputChange { [weak self] in Task { @MainActor in self?.defaultOutputChanged() } },
@@ -209,14 +309,6 @@ final class Controller {
                 MainActor.assumeIsolated { self?.wokeUp() }
             },
         ]
-        // Another renderer (e.g. Downmix) already reading BlackHole: listening too would play
-        // both mixes at once, and taking the Mac's output back would cut it off.
-        if listenOnLaunch, let loop = Devices.loopback(), case let others = Devices.otherCapturers(of: loop), !others.isEmpty {
-            let who = ListFormatter.localizedString(byJoining: others)
-            Log.write(.route, "not listening on launch: \(who) is using \(Devices.name(loop))")
-            errorMessage = "\(who) is using \(Devices.name(loop)). Turn it off, then turn Sfera on."
-            return
-        }
         if listenOnLaunch { start() } else {   // e.g. after a crash on BlackHole
             restoreMacOutput()
             restoreLoopbackVolume()
@@ -227,6 +319,13 @@ final class Controller {
     func shutdown() {
         Log.write(.app, "quit")
         stop()
+        settingsLogTask?.cancel()
+        settingsLogTask = nil
+        listeners = []
+        dataSourceListeners = [:]
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in systemObservers { center.removeObserver(observer) }
+        systemObservers = []
         let closed = DispatchSemaphore(value: 0)
         routing.async { closed.signal() }
         _ = closed.wait(timeout: .now() + 2)
@@ -240,6 +339,7 @@ final class Controller {
         Log.write(.user, on ? "turned on" : "turned off")
         watchdogRestarts = 0
         loopbackFailures = 0
+        failedLoopbackUID = nil
         on ? start() : stop()
     }
 
@@ -269,17 +369,23 @@ final class Controller {
         guard wantsOn else { return "Turn on to spatialise everything you play" }
         guard route != .none else {
             if awaitingPermission { return "macOS counts BlackHole as a microphone. Nothing is recorded." }
-            if waitingToRetry { return "Audio stopped on \(outputName ?? "your output") · trying again" }
+            if waitingToRetry {
+                return retryReason == .initialOpen
+                    ? "Couldn't open \(outputName ?? "your output") · trying again"
+                    : "Audio stopped on \(outputName ?? "your output") · trying again"
+            }
             if openingSlow { return "Waiting for macOS · if a permission prompt is open, answer it" }
             return "Connecting to your output…"
         }
         if !receiving {
-            if route == .tap, !everReceived, Date().timeIntervalSince(startedAt) > 8 {
+            if tapSilenceHint {
                 return "No sound yet? Allow Sfera under Privacy & Security › Screen & System Audio Recording"
             }
             return "Play something in any app"
         }
-        let what = incoming == "Stereo" ? (settings.upmix.generateLFE ? "Upmixed to 7.1.4" : "Upmixed to 7.0.4") : (incoming == "Atmos" ? "9.1.6 bed" : "\(incoming) bed")
+        let what = incoming == "Stereo"
+            ? (settings.upmix.generateLFE ? "Upmixed to 7.1.4" : "Upmixed to 7.0.4")
+            : Layout.describeBed(activeChannels: activeChannels)
         return settings.spatial ? "\(what) · rendered for headphones" : "Original · loudness-matched"
     }
 
@@ -287,7 +393,7 @@ final class Controller {
     var routeNote: String? {
         guard route != .none else { return nil }
         switch route {
-        case .loopback: return "\(loopbackName ?? "BlackHole") → \(outputName ?? "output")"
+        case .loopback: return "\(activeLoopbackName ?? loopbackName ?? "BlackHole") → \(outputName ?? "output")"
         case .tap:
             if loopbackName == nil { return "Stereo only · install BlackHole 16ch for Atmos and surround" }
             if !useLoopback { return "Stereo only · BlackHole is off in Settings" }
@@ -308,9 +414,11 @@ final class Controller {
         wantsOn = true
         errorMessage = nil
         waitingToRetry = false
+        retryReason = .none
         loopbackName = Devices.loopback().map(Devices.name)
         playerWatch.start()
-        if useLoopback, !loopbackDeclined, let loop = Devices.loopback() {
+        if useLoopback, !loopbackDeclined, let loop = Devices.loopback(),
+           Devices.uid(loop) != failedLoopbackUID {
             startLoopback(loop)
         } else {
             startTap()
@@ -322,25 +430,25 @@ final class Controller {
         wantsOn = false
         loopbackDeclined = false
         waitingToRetry = false
+        retryReason = .none
         watchdogRestarts = 0
         teardown()
         playerWatch.stop()
         restoreMacOutput()
         restoreLoopbackVolume()
+        restoreDeviceProperties()
         scheduleTimer()
     }
 
     /// Tears the route down and builds it again; every caller says why.
     private func restart(_ why: String) {
         Log.write(.route, "rebuilding: \(why)")
-        restarting = true
-        defer { restarting = false }
         teardown()
         start()
     }
 
     private func teardown() {
-        generation += 1
+        _ = bumpGeneration()
         opening = false
         openingSlow = false
         if let old = session {
@@ -350,8 +458,11 @@ final class Controller {
         }
         routeListeners = []
         route = .none
+        activeLoopbackName = nil
         receiving = false
         everReceived = false
+        tapSilenceHint = false
+        lastAudio = .distantPast
         activeChannels = 0
         level = 0
     }
@@ -359,14 +470,31 @@ final class Controller {
     /// Surround: the Mac plays into BlackHole; Sfera reads every channel and plays the
     /// binaural result to your headphones.
     private func startLoopback(_ loop: AudioDeviceID) {
+        // Coexistence policy: never open or alter a loopback already read by another renderer
+        // (e.g. Downmix) — applies on launch, manual start, and background rebuilds alike.
+        let others = Devices.otherCapturers(of: loop)
+        if !others.isEmpty {
+            let who = ListFormatter.localizedString(byJoining: others)
+            Log.write(.route, "not opening \(Devices.name(loop)): \(who) is using it")
+            errorMessage = "\(who) is using \(Devices.name(loop)). Turn it off, then turn Sfera on."
+            wantsOn = false
+            waitingToRetry = false
+            retryReason = .none
+            playerWatch.stop()
+            scheduleTimer()
+            return
+        }
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .notDetermined:
+            guard !awaitingPermission else { return }
             awaitingPermission = true
+            let permGen = generation
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
                 Task { @MainActor in
                     guard let self else { return }
                     self.awaitingPermission = false
-                    if self.wantsOn, self.session == nil { self.start() }
+                    guard permGen == self.generation, self.wantsOn, self.session == nil, !self.opening else { return }
+                    self.start()
                 }
             }
             return
@@ -384,16 +512,19 @@ final class Controller {
             startTap()
             return
         }
-        if let uid = Devices.uid(out) { UserDefaults.standard.set(uid, forKey: Key.restore) }
+        outputName = Devices.name(out)
         if !Devices.isSpeakerOutput(out) { remember(out) }
-        if Devices.defaultOutput() != loop { setMacOutput(loop) }
+        // Don't switch the Mac's default output to BlackHole until the session is actually open
+        // and ready (so open failures or slow prompts never mute the Mac).
         Log.write(.route, "opening \(Devices.name(loop)) → \(Devices.describe(out)) · \(why)")
-        open(.loopback(loop, output: out, setVolume: !restarting))
+        open(.loopback(loop, output: out))
     }
 
     /// Stereo: tap every app except Sfera and play to the real output.
     private func startTap() {
         restoreMacOutput()
+        restoreLoopbackVolume()
+        restoreDeviceProperties()
         let loop = Devices.loopback()
         let current = Devices.defaultOutput().flatMap { Devices.isLoopback($0) ? nil : $0 }
         // A virtual output you picked (not a loopback) is kept; real devices follow the policy.
@@ -403,34 +534,51 @@ final class Controller {
             Log.write(.route, "no headphones or speakers to play to; turning off")
             errorMessage = "Sfera couldn't find headphones or speakers to play to."
             wantsOn = false
+            playerWatch.stop()
+            scheduleTimer()
             return
         }
+        outputName = Devices.name(target)
         if Devices.isPhysicalOutput(target), !Devices.isSpeakerOutput(target) { remember(target) }
-        if Devices.defaultOutput() != target { setMacOutput(target) }
+        if Devices.defaultOutput() != target {
+            if !setMacOutput(target) {
+                Log.write(.route, "warning: couldn't move Mac default output to \(Devices.name(target)) for tap")
+            }
+        }
         Log.write(.route, "opening stereo tap → \(Devices.describe(target)) · \(why)")
         open(.tap(output: target))
     }
 
     private enum Opening: Sendable {
-        case loopback(AudioDeviceID, output: AudioDeviceID, setVolume: Bool)
+        case loopback(AudioDeviceID, output: AudioDeviceID)
         case tap(output: AudioDeviceID)
     }
 
     /// Builds the session on `routing`, then finishes on the main actor.
     private func open(_ what: Opening) {
-        generation += 1
-        let generation = self.generation
+        let generation = bumpGeneration()
+        let activeGen = activeGeneration
         opening = true
         openingSince = Date()
         openRequested = openingSince
         outputChangedWhileOpening = false
         let settings = self.settings
         routing.async { [weak self] in
+            // Skip stale opens before touching Core Audio at all.
+            guard activeGen.load() == generation else { return }
             let result = Result<Session, any Error> {
                 switch what {
-                case .loopback(let loop, let out, _): try Session(source: .loopback(loop), output: out, settings: settings)
+                case .loopback(let loop, let out): try Session(source: .loopback(loop), output: out, settings: settings)
                 case .tap(let out): try Session(source: .tap, output: out, settings: settings)
                 }
+            }
+            // If superseded while building, tear down immediately on the routing queue.
+            if activeGen.load() != generation {
+                if case .success(let stale) = result {
+                    stale.stop()
+                    if let props = stale.priorProperties { Session.restoreDeviceProperties(props) }
+                }
+                return
             }
             Task { @MainActor in self?.opened(what, result, generation: generation) }
         }
@@ -439,44 +587,81 @@ final class Controller {
     private func opened(_ what: Opening, _ result: Result<Session, any Error>, generation: Int) {
         guard generation == self.generation, wantsOn else {
             // Stopped or rerouted while this one was opening.
-            if case .success(let stale) = result { routing.async { stale.stop() } }
+            if case .success(let stale) = result {
+                routing.async {
+                    stale.stop()
+                    if let props = stale.priorProperties { Session.restoreDeviceProperties(props) }
+                }
+            }
             return
         }
         opening = false
         openingSlow = false
         switch (what, result) {
-        case (.loopback(_, let out, _), .failure(let error)):
-            loopbackFailures += 1
-            if loopbackFailures == 1 {
-                // Often a device that was just plugged in and isn't ready yet: try again
-                // before settling for stereo.
-                Log.write(.route, "BlackHole route to \(Devices.describe(out)) failed: \(error.localizedDescription) · trying again in 2 s")
-                nextAttempt = Date().addingTimeInterval(2)
-                waitingToRetry = true
-                return
-            }
-            Log.write(.route, "BlackHole route to \(Devices.describe(out)) failed again: \(error.localizedDescription) · falling back to stereo")
-            startTap()
+        case (.loopback(let loop, let out), .failure(let error)):
+            handleLoopbackFailure(loop: loop, output: out, reason: error.localizedDescription)
         case (.tap, .failure(let error)):
             Log.write(.route, "tap route failed: \(error.localizedDescription) · turning off")
             errorMessage = "Sfera couldn't start: \(error.localizedDescription) Allow Sfera under Privacy & Security › Screen & System Audio Recording."
             wantsOn = false
+            playerWatch.stop()
             scheduleTimer()
-        case (.loopback(let loop, let out, let setVolume), .success(let session)):
+        case (.loopback(let loop, let out), .success(let session)):
+            // Claim volume ownership per loopback UID before redirecting system audio to it.
+            let loopUID = Devices.uid(loop)
+            var tookVolumeOwnership = false
+            if let existing = savedRestoreVolume(), existing.uid != loopUID {
+                restoreLoopbackVolume()
+            }
+            if let loopUID, savedRestoreVolume()?.uid != loopUID {
+                if let captured = Devices.captureVolumeState(loop) {
+                    setSavedRestoreVolume(captured)
+                    tookVolumeOwnership = true
+                }
+                if !Devices.setVolume(Self.loopbackStartVolume, unmute: loop) {
+                    Log.write(.route, "warning: couldn't set \(Devices.name(loop)) volume/mute")
+                }
+            }
+
+            // Record the pre-Sfera default output (not `out`, unless Mac is already on a loopback)
+            // only when taking ownership, never overwriting an existing recovery record on rebuild.
+            let preExistingRestore = savedRestoreUID()
+            if preExistingRestore == nil {
+                if let current = Devices.defaultOutput(), !Devices.isLoopback(current), let uid = Devices.uid(current) {
+                    setSavedRestoreUID(uid)
+                } else if let uid = Devices.uid(out) {
+                    setSavedRestoreUID(uid)
+                }
+            }
+
+            // Now that the session is live and volume is set, switch the Mac's output to BlackHole.
+            if Devices.defaultOutput() != loop {
+                if !setMacOutput(loop) {
+                    if preExistingRestore == nil { setSavedRestoreUID(nil) }
+                    if tookVolumeOwnership { restoreLoopbackVolume() }
+                    let props = session.priorProperties
+                    routing.async {
+                        session.stop()
+                        if let props { Session.restoreDeviceProperties(props) }
+                    }
+                    handleLoopbackFailure(loop: loop, output: out, reason: "couldn't switch the Mac's output to \(Devices.name(loop))")
+                    return
+                }
+            }
+
+            if priorDeviceProperties == nil, let props = session.priorProperties {
+                priorDeviceProperties = props
+            }
             self.session = session
             session.update(settings)
-            if setVolume {
-                let d = UserDefaults.standard
-                if d.object(forKey: Key.restoreVolume) == nil, let current = Devices.volumeScalar(loop) {
-                    d.set(current, forKey: Key.restoreVolume)
-                }
-                Devices.setVolume(Self.loopbackStartVolume, unmute: loop)
-            }
             route = .loopback
+            activeLoopbackName = Devices.name(loop)
             loopbackFailures = 0
+            failedLoopbackUID = nil
             began(output: out)
             routeListeners += [
                 Devices.onRateChange(loop) { [weak self] in Task { @MainActor in self?.rateChanged() } },
+                Devices.onAliveChange(loop) { [weak self] in Task { @MainActor in self?.deviceListChanged() } },
             ].compactMap { $0 }
             Log.write(.route, String(format: "BlackHole route open: %@ → %@ at %.0f Hz, %d channels, clocked by %@ (%.2f s to open)",
                                      Devices.name(loop), Devices.name(out), session.sampleRate, session.channels,
@@ -486,6 +671,8 @@ final class Controller {
             self.session = session
             session.update(settings)
             route = .tap
+            activeLoopbackName = nil
+            loopbackFailures = 0
             began(output: target)
             Log.write(.route, String(format: "tap route open → %@ at %.0f Hz (%.2f s to open)",
                                      Devices.name(target), session.sampleRate, Date().timeIntervalSince(openRequested)))
@@ -493,9 +680,30 @@ final class Controller {
         }
     }
 
+    private func handleLoopbackFailure(loop: AudioDeviceID, output out: AudioDeviceID, reason: String) {
+        loopbackFailures += 1
+        // Restore direct playback immediately so the Mac is never muted during retry or fallback.
+        restoreMacOutput()
+        if loopbackFailures == 1 {
+            // Often a device that was just plugged in and isn't ready yet: try again
+            // before settling for stereo.
+            Log.write(.route, "BlackHole route to \(Devices.describe(out)) failed: \(reason) · trying again in 2 s")
+            outputName = Devices.name(out)
+            nextAttempt = Date().addingTimeInterval(2)
+            retryReason = .initialOpen
+            waitingToRetry = true
+            return
+        }
+        failedLoopbackUID = Devices.uid(loop)
+        Log.write(.route, "BlackHole route to \(Devices.describe(out)) failed again: \(reason) · falling back to stereo")
+        startTap()
+    }
+
     private func began(output: AudioDeviceID) {
         outputName = Devices.name(output)
         startedAt = Date()
+        lastAudio = .distantPast
+        tapSilenceHint = false
         lastCallbacks = 0
         stalledTicks = 0
         health = Health()
@@ -518,7 +726,7 @@ final class Controller {
         let outputs = Devices.physicalOutputs().filter { $0 != loop }
         let current = Devices.defaultOutput().flatMap { outputs.contains($0) ? $0 : nil }
         if let current, !Devices.isSpeakerOutput(current) { return (current, "the Mac's output") }
-        if let uid = UserDefaults.standard.string(forKey: Key.preferred),
+        if let uid = savedPreferredUID(),
            let d = outputs.first(where: { Devices.uid($0) == uid }) { return (d, "the device you listened on last") }
         let wearable = outputs.filter { !Devices.isSpeakerOutput($0) }
         for transport in [kAudioDeviceTransportTypeUSB, kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE] {
@@ -534,46 +742,74 @@ final class Controller {
 
     /// The device you listen on from now on (see `Key.preferred`).
     private func remember(_ device: AudioDeviceID) {
-        guard persisting, let uid = Devices.uid(device) else { return }
-        let d = UserDefaults.standard
-        guard d.string(forKey: Key.preferred) != uid else { return }
-        d.set(uid, forKey: Key.preferred)
+        guard let uid = Devices.uid(device) else { return }
+        guard savedPreferredUID() != uid else { return }
+        setSavedPreferredUID(uid)
         Log.write(.route, "\(Devices.name(device)) is now the device Sfera prefers")
     }
 
     /// Sets the Mac's output and logs it as Sfera's doing.
-    private func setMacOutput(_ device: AudioDeviceID) {
+    @discardableResult
+    private func setMacOutput(_ device: AudioDeviceID) -> Bool {
         expectedMacOutput = device
         let ok = Devices.setDefaultOutput(device)
+        if !ok { expectedMacOutput = nil }
         Log.write(.device, "Sfera set the Mac's output to \(Devices.name(device))\(ok ? "" : " (FAILED)")")
+        return ok
     }
 
-    /// Hands the Mac's output back to the real device if Sfera left it on the loopback.
-    /// Not while another app (e.g. Downmix) is reading the loopback: it owns the route now
-    /// and hands the output back itself; switching away would cut it off.
+    /// Hands the Mac's output back to the pre-Sfera device if Sfera left it on a loopback.
+    /// Retains the recovery record until restoration succeeds or ownership is handed off.
     private func restoreMacOutput() {
-        let d = UserDefaults.standard
-        guard let uid = d.string(forKey: Key.restore) else { return }
-        d.removeObject(forKey: Key.restore)
-        guard let current = Devices.defaultOutput(), Devices.isLoopback(current), let device = Devices.device(uid: uid) else { return }
+        guard let uid = savedRestoreUID() else { return }
+        guard let current = Devices.defaultOutput() else { return }
+        guard Devices.isLoopback(current) else {
+            // The Mac is already routed away from any loopback.
+            setSavedRestoreUID(nil)
+            return
+        }
         let others = Devices.otherCapturers(of: current)
         guard others.isEmpty else {
             Log.write(.route, "left the Mac's output on \(Devices.name(current)): \(others.joined(separator: ", ")) is using it")
+            setSavedRestoreUID(nil)
             return
         }
-        setMacOutput(device)
+        // Prefer the saved pre-Sfera device; if disconnected, fall back to any available physical output
+        // so the Mac isn't stranded on an unread BlackHole.
+        let target = Devices.device(uid: uid) ?? chooseRealOutput(excluding: current)?.0
+        guard let target else {
+            Log.write(.route, "couldn't restore Mac output: saved device \(uid) not connected and no fallback available")
+            return
+        }
+        if setMacOutput(target) {
+            setSavedRestoreUID(nil)
+        }
     }
 
-    /// Puts BlackHole's volume back to where it was before Sfera set it to the middle, so
-    /// the next app reading BlackHole doesn't get Sfera's −32 dB.
+    /// Puts the owned loopback device's volume and mute controls back to where they were before
+    /// Sfera changed them. Retains the record until restoration succeeds.
     private func restoreLoopbackVolume() {
-        let d = UserDefaults.standard
-        guard d.object(forKey: Key.restoreVolume) != nil else { return }
-        let volume = d.float(forKey: Key.restoreVolume)
-        d.removeObject(forKey: Key.restoreVolume)
-        guard let loop = Devices.loopback() else { return }
-        Devices.setVolume(volume, unmute: loop)
-        Log.write(.route, String(format: "BlackHole volume back to %.0f %%", volume * 100))
+        guard let state = savedRestoreVolume() else { return }
+        guard let device = Devices.device(uid: state.uid) else {
+            Log.write(.route, "couldn't restore volume for \(state.uid): device not connected")
+            return
+        }
+        if Devices.restoreVolumeState(state, on: device) {
+            setSavedRestoreVolume(nil)
+            if let scalar = Devices.volumeScalar(device) {
+                Log.write(.route, String(format: "%@ volume restored (%.0f %%)", Devices.name(device), scalar * 100))
+            } else {
+                Log.write(.route, "\(Devices.name(device)) volume/mute state restored")
+            }
+        } else {
+            Log.write(.route, "warning: couldn't fully restore volume/mute for \(Devices.name(device))")
+        }
+    }
+
+    private func restoreDeviceProperties() {
+        guard let props = priorDeviceProperties else { return }
+        priorDeviceProperties = nil
+        routing.async { Session.restoreDeviceProperties(props) }
     }
 
     // MARK: - Events
@@ -588,40 +824,77 @@ final class Controller {
     /// as "you picked it" and dropped to stereo until BlackHole was picked again.
     private func defaultOutputChanged() {
         noteDeviceChanges()
+        playerWatch.refresh()
         let current = Devices.defaultOutput()
+        let wasExpected = current != nil && current == expectedMacOutput
         if current != lastMacOutput {
-            if current == nil || current != expectedMacOutput {
+            if !wasExpected {
                 Log.write(.device, "Mac output: \(lastMacOutput.map(Devices.name) ?? "none") → \(current.map(Devices.describe) ?? "none")")
             }
             lastMacOutput = current
         }
-        if current == expectedMacOutput { expectedMacOutput = nil }
+        if wasExpected { expectedMacOutput = nil }
         if opening { outputChangedWhileOpening = true; return }
-        guard wantsOn, let session, let now = current else { return }
+        guard wantsOn, let now = current else { return }
+        // Never chase our own private aggregate if it somehow surfaced.
+        if Devices.uid(now)?.hasPrefix("dev.sfera.") == true { return }
         let nowIsLoopback = Devices.isLoopback(now)
         let pluggedIn = justConnected(now)
+
+        // If waiting to retry with no active session, honor an explicit user output choice so
+        // the pending retry doesn't overwrite it.
+        guard let session else {
+            guard !wasExpected else { return }
+            if nowIsLoopback {
+                if useLoopback {
+                    loopbackDeclined = false
+                    failedLoopbackUID = nil
+                    loopbackFailures = 0
+                }
+            } else {
+                setSavedRestoreUID(nil)
+                if Devices.isPhysicalOutput(now) {
+                    if !Devices.isSpeakerOutput(now) { remember(now) }
+                    if !pluggedIn, waitingToRetry, retryReason == .initialOpen {
+                        loopbackDeclined = true
+                    }
+                } else {
+                    // User chose a non-loopback virtual/aggregate device during retry.
+                    loopbackDeclined = true
+                }
+            }
+            return
+        }
+
         switch route {
         case .loopback:
-            guard case .loopback(let loop) = session.source, now != loop, !nowIsLoopback, Devices.isPhysicalOutput(now) else { return }
-            remember(now)
-            if pluggedIn {
-                restart("\(Devices.name(now)) was just connected and macOS made it the output · staying spatial, playing to it")
-                return
+            guard case .loopback(let loop) = session.source, now != loop, !nowIsLoopback else { return }
+            if Devices.isPhysicalOutput(now) {
+                remember(now)
+                if pluggedIn {
+                    restart("\(Devices.name(now)) was just connected and macOS made it the output · staying spatial, playing to it")
+                    return
+                }
             }
-            UserDefaults.standard.removeObject(forKey: Key.restore)
+            setSavedRestoreUID(nil)
+            restoreLoopbackVolume()
+            restoreDeviceProperties()
             loopbackDeclined = true
             restart("you chose \(Devices.name(now)) as the Mac's output · leaving BlackHole, stereo only")
         case .tap:
             if nowIsLoopback {
                 guard useLoopback else { return }
                 loopbackDeclined = false
+                failedLoopbackUID = nil
+                loopbackFailures = 0
                 restart("you chose \(Devices.name(now)) · surround on")
-            } else if pluggedIn, Devices.isPhysicalOutput(now), useLoopback, !microphoneDenied, Devices.loopback() != nil {
+            } else if pluggedIn, Devices.isPhysicalOutput(now), useLoopback, !microphoneDenied,
+                      let loop = Devices.loopback(), Devices.uid(loop) != failedLoopbackUID {
                 remember(now)
                 loopbackDeclined = false
                 restart("\(Devices.name(now)) was just connected · surround on it")
-            } else if now != session.output, Devices.isPhysicalOutput(now) {
-                remember(now)
+            } else if now != session.output {
+                if Devices.isPhysicalOutput(now) { remember(now) }
                 restart("you chose \(Devices.name(now)) · stereo to it")
             }
         case .none:
@@ -643,9 +916,55 @@ final class Controller {
             Log.write(.device, "disconnected: \(known.name)")
             knownDevices[id] = nil
         }
+        // If the previously failing loopback is no longer present, allow retrying if it returns.
+        if let failedUID = failedLoopbackUID, Devices.device(uid: failedUID) == nil {
+            failedLoopbackUID = nil
+            loopbackFailures = 0
+        }
         for id in present where knownDevices[id] == nil {
             knownDevices[id] = (Devices.name(id), now)
             Log.write(.device, "connected: \(Devices.describe(id))")
+        }
+        syncDataSourceListeners()
+    }
+
+    /// Watches output data-source changes on built-in devices (3.5mm headphone jack plug/unplug
+    /// on Macs that keep the same AudioDeviceID and switch only kAudioDevicePropertyDataSource).
+    private func syncDataSourceListeners() {
+        let builtIn = Set(Devices.all().filter {
+            Devices.transport($0) == kAudioDeviceTransportTypeBuiltIn
+                && Devices.channels($0, scope: kAudioObjectPropertyScopeOutput) >= 1
+        })
+        for gone in dataSourceListeners.keys where !builtIn.contains(gone) {
+            dataSourceListeners[gone] = nil
+            knownSpeakerState[gone] = nil
+        }
+        for id in builtIn where dataSourceListeners[id] == nil {
+            knownSpeakerState[id] = Devices.isSpeakerOutput(id)
+            dataSourceListeners[id] = Devices.onDataSourceChange(id) { [weak self] in
+                Task { @MainActor in self?.dataSourceChanged(id) }
+            }
+        }
+    }
+
+    private func dataSourceChanged(_ device: AudioDeviceID) {
+        let wasSpeaker = knownSpeakerState[device]
+        let nowSpeaker = Devices.isSpeakerOutput(device)
+        knownSpeakerState[device] = nowSpeaker
+        guard wasSpeaker != nowSpeaker else { return }
+        Log.write(.device, "output data source changed: \(Devices.describe(device))")
+        guard wantsOn, let session else { return }
+        if device == session.output {
+            outputName = Devices.name(device)
+            if !nowSpeaker {
+                remember(device)
+            } else if let other = Devices.physicalOutputs().first(where: { $0 != device && !Devices.isSpeakerOutput($0) }) {
+                restart("\(Devices.name(device)) switched to speakers · moving to \(Devices.name(other))")
+            }
+        } else if !nowSpeaker {
+            remember(device)
+            loopbackDeclined = false
+            restart("\(Devices.name(device)) headphones connected · moving to it")
         }
     }
 
@@ -654,14 +973,19 @@ final class Controller {
     /// stay on the speakers until you switched outputs by hand).
     private func deviceListChanged() {
         noteDeviceChanges()
-        loopbackName = Devices.loopback().map(Devices.name)
+        playerWatch.refresh()
+        let bestLoop = Devices.loopback()
+        loopbackName = bestLoop.map(Devices.name)
         guard wantsOn else { return }
         guard let session else {
-            if !opening, !waitingToRetry { start() }
+            if !opening, !waitingToRetry, !awaitingPermission { start() }
             return
         }
-        if !Devices.all().contains(session.output) || !Devices.isAlive(session.output) {
+        let all = Set(Devices.all())
+        if !all.contains(session.output) || !Devices.isAlive(session.output) {
             restart("\(Devices.name(session.output)) went away")
+        } else if case .loopback(let loop) = session.source, (!all.contains(loop) || !Devices.isAlive(loop)) {
+            restart("\(activeLoopbackName ?? Devices.name(loop)) went away")
         } else if Devices.isSpeakerOutput(session.output),
                   let headphones = knownDevices.keys.first(where: {
                       justConnected($0) && Devices.isPhysicalOutput($0) && !Devices.isSpeakerOutput($0) && !Devices.isLoopback($0)
@@ -669,7 +993,8 @@ final class Controller {
             remember(headphones)
             loopbackDeclined = false
             restart("\(Devices.name(headphones)) connected · moving from \(Devices.name(session.output)) to it")
-        } else if route == .tap, useLoopback, !loopbackDeclined, !microphoneDenied, Devices.loopback() != nil {
+        } else if route == .tap, useLoopback, !loopbackDeclined, !microphoneDenied,
+                  let loop = bestLoop, Devices.uid(loop) != failedLoopbackUID {
             restart("BlackHole appeared · switching to surround")
         }
     }
@@ -679,7 +1004,8 @@ final class Controller {
         guard let session else { return }
         var rates = [Devices.nominalRate(session.output)]
         if case .loopback(let loop) = session.source { rates.append(Devices.nominalRate(loop)) }
-        if rates.contains(where: { abs($0 - session.sampleRate) > 0.5 }) {
+        // 0 is a failed read (a device going away), not a new rate; the alive listener handles that.
+        if rates.contains(where: { $0 > 0 && abs($0 - session.sampleRate) > 0.5 }) {
             restart("sample rate changed (session \(Int(session.sampleRate)) Hz, devices now \(rates.map { Int($0) }))")
         }
     }
@@ -705,7 +1031,12 @@ final class Controller {
         guard let session else {
             if opening {
                 let slow = Date().timeIntervalSince(openingSince) > 5
-                if slow != openingSlow { openingSlow = slow }
+                if slow != openingSlow {
+                    openingSlow = slow
+                    // If a rebuild stalled while the Mac was left on BlackHole, restore direct
+                    // playback so audio isn't muted while waiting for macOS.
+                    if slow { restoreMacOutput() }
+                }
                 return
             }
             // Retry a failed start every few seconds (e.g. right after a device change), or
@@ -721,6 +1052,8 @@ final class Controller {
         if peak > 1e-5 { lastAudio = Date(); everReceived = true }
         let nowReceiving = Date().timeIntervalSince(lastAudio) < 1.5
         if nowReceiving != receiving { receiving = nowReceiving }
+        let showTapHint = route == .tap && !everReceived && !nowReceiving && Date().timeIntervalSince(startedAt) > 8
+        if showTapHint != tapSilenceHint { tapSilenceHint = showTapHint }
         let mask = sp.activeChannels
         if mask != activeChannels { activeChannels = mask }
         let kind = sp.incoming
@@ -766,6 +1099,7 @@ final class Controller {
         let delay = Self.retryDelays[watchdogRestarts - 1]
         Log.write(.health, "IO stopped (no callbacks for 3 s) · audio stopped on \(name)\(neverStarted ? " (no audio ever arrived)" : ""); retry \(watchdogRestarts) of \(Self.retryDelays.count) in \(Int(delay)) s")
         nextAttempt = Date().addingTimeInterval(delay)
+        retryReason = .audioStopped
         waitingToRetry = true
     }
 
@@ -817,6 +1151,11 @@ final class Controller {
             health.overloadsLogged = overloads
             health.lastOverloadLog = now
         }
+        let dropped = session.droppedOutputs
+        if dropped > health.droppedOutputsLogged {
+            Log.write(.health, "IO callback delivered no usable output buffer ×\(dropped - health.droppedOutputsLogged) on \(outputName ?? "output")")
+            health.droppedOutputsLogged = dropped
+        }
 
         // Sound in, nothing out.
         if peaks.input > Spatializer.activityThreshold, !(peaks.output > 0), !sp.isDormant {
@@ -834,6 +1173,13 @@ final class Controller {
            case .loopback(let loop) = session.source {
             let feeding = playerWatch.players(on: loop)
             if !feeding.isEmpty { checkLoopback(loop, feeding: feeding) }
+        } else if route == .tap, health.sound, health.silentSeconds >= 5, now >= health.nextCheck,
+                  !playerWatch.players.isEmpty {
+            // Tap had previously delivered sound, so capture permission is granted; sustained
+            // silence while apps are actively outputting indicates a lost process tap.
+            let who = PlayerWatch.describe(playerWatch.players)
+            heal("tap has read silence for \(health.silentSeconds) s while \(who)")
+            return
         }
 
         let interval: TimeInterval = health.inMax > Self.silence ? 60 : 300
@@ -915,6 +1261,17 @@ final class Controller {
 
     private func wokeUp() {
         Log.write(.system, "Mac woke up · Sfera \(wantsOn ? "on, route \(route) → \(outputName ?? "?")" : "off") · Mac → \(Devices.defaultOutput().map(Devices.name) ?? "none")")
+        noteDeviceChanges()
+        playerWatch.refresh()
+        guard wantsOn else { return }
+        if session == nil {
+            if !opening, !awaitingPermission { start() }
+            return
+        }
+        // Verify route liveness, device presence, sample rates, and default output after wake.
+        deviceListChanged()
+        rateChanged()
+        defaultOutputChanged()
     }
 
     // MARK: - Log: launch, settings, snapshots
@@ -944,7 +1301,7 @@ final class Controller {
         Log.write(.app, "listen on launch \(listenOnLaunch ? "on" : "off") · BlackHole route \(useLoopback ? "on" : "off") · \(settingsSummary)")
         let devices = Devices.all().filter { Devices.transport($0) != kAudioDeviceTransportTypeAggregate }
         Log.write(.device, "devices: \(devices.map(Devices.describe).joined(separator: ", "))")
-        let preferred = UserDefaults.standard.string(forKey: Key.preferred).map { uid in Devices.device(uid: uid).map(Devices.name) ?? "\(uid) (not connected)" }
+        let preferred = savedPreferredUID().map { uid in Devices.device(uid: uid).map(Devices.name) ?? "\(uid) (not connected)" }
         Log.write(.device, "Mac output: \(Devices.defaultOutput().map(Devices.describe) ?? "none") · preferred: \(preferred ?? "none yet")")
     }
 
@@ -1006,12 +1363,12 @@ final class Controller {
         let loop: AudioDeviceID? = if case .loopback(let l) = session.source { l } else { nil }
         let before = session.callbacks
         let sp = session.spatializer
-        _ = sp.takePeaks()
+        _ = sp.takeSnapshotPeaks()
         DispatchQueue.global(qos: .userInitiated).async {
             let direct = loop.flatMap { Devices.directInputPeak($0, seconds: 0.5) }
             if loop == nil { Thread.sleep(forTimeInterval: 0.5) }
             let after = session.callbacks
-            let peaks = sp.takePeaks()
+            let peaks = sp.takeSnapshotPeaks()
             var line = "over 0.5 s: IO cycles +\(after - before) · Sfera read \(LogFormat.db(peaks.input)) · Sfera played \(LogFormat.db(peaks.output))"
             if loop != nil { line += " · BlackHole read directly \(direct.map(LogFormat.db) ?? "unreadable")" }
             Log.write(.mark, line)
@@ -1026,7 +1383,7 @@ final class Controller {
             let sp = session.spatializer
             let source: String = if case .loopback(let l) = session.source { Devices.describe(l) } else { "process tap" }
             lines.append("session: \(source) → \(Devices.describe(session.output)) · clocked by \(session.clockedBy) · \(Int(session.sampleRate)) Hz · \(session.channels) ch · up \(LogFormat.seconds(Date().timeIntervalSince(startedAt)))")
-            lines.append("IO cycles \(session.callbacks) · overloads \(session.overloads) · DSP resets \(sp.faults) · input NaN blocks \(sp.inputFaults)")
+            lines.append("IO cycles \(session.callbacks) · dropped outputs \(session.droppedOutputs) · overloads \(session.overloads) · DSP resets \(sp.faults) · input NaN blocks \(sp.inputFaults)\(session.streamUsageWarning ? " · stream-usage warning" : "")")
             lines.append("now: in \(LogFormat.db(sp.inputPeak)) · out \(LogFormat.db(sp.outputPeak)) · \(sp.incoming) · channels 0x\(String(sp.activeChannels, radix: 16)) · dormant \(sp.isDormant) · silent for \(health.silentSeconds) s · sound this session \(health.sound)")
         } else {
             lines.append("session: none")
@@ -1038,7 +1395,7 @@ final class Controller {
             lines.append("BlackHole: \(Devices.describe(loop)) · volume \(volume)\(others.isEmpty ? "" : " · also read by \(others.joined(separator: ", "))")")
         }
         lines.append("apps playing: \(PlayerWatch.describe(playerWatch.players))")
-        let preferred = UserDefaults.standard.string(forKey: Key.preferred).flatMap { Devices.device(uid: $0) }.map(Devices.name)
+        let preferred = savedPreferredUID().flatMap { Devices.device(uid: $0) }.map(Devices.name)
         lines.append("preferred output: \(preferred ?? "none connected")")
         let devices = Devices.all().filter { Devices.transport($0) != kAudioDeviceTransportTypeAggregate }
         lines.append("devices: \(devices.map(Devices.describe).joined(separator: ", "))")
@@ -1051,12 +1408,17 @@ final class Controller {
     /// Only meaningful for the bundled app.
     var openAtLogin = SMAppService.mainApp.status == .enabled {
         didSet {
-            guard oldValue != openAtLogin, persisting else { return }
+            guard oldValue != openAtLogin, persisting, !revertingOpenAtLogin else { return }
             do {
                 if openAtLogin { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+                loginErrorMessage = nil
             } catch {
-                errorMessage = "Couldn't change Open at Login: \(error.localizedDescription)"
+                let message = "Couldn't change Open at Login: \(error.localizedDescription)"
+                loginErrorMessage = message
+                errorMessage = message
+                revertingOpenAtLogin = true
                 openAtLogin = SMAppService.mainApp.status == .enabled
+                revertingOpenAtLogin = false
             }
         }
     }
@@ -1066,6 +1428,7 @@ final class Controller {
     func preview(_ page: String) {
         wantsOn = page != "off"
         loopbackName = "BlackHole 16ch"
+        activeLoopbackName = page == "stereo-tap" ? nil : "BlackHole 16ch"
         outputName = "FIIO KA13"
         route = page == "stereo-tap" ? .tap : .loopback
         receiving = page != "off"

@@ -11,15 +11,17 @@ public enum Diagnostics {
 
     /// The room's early reflections: azimuth and interaural delay in samples.
     public static func reflectionITDs(sampleRate: Double = 48000, renderer: Renderer) -> [(azimuth: Double, samples: Int)] {
-        Room(sampleRate: sampleRate).reflectionITDs(renderer: renderer)
+        renderer == .refined
+            ? RefinedRoom(sampleRate: sampleRate).reflectionITDs()
+            : Room(sampleRate: sampleRate).reflectionITDs()
     }
 
     /// Energy of each stereo-upmix output (speaker name, sum of squares) for `left`/`right`,
     /// skipping the first `skip` output samples (the upmix latency is added automatically).
-    /// Both renderers share the upmix.
     public static func upmixEnergies(left: [Float], right: [Float], sampleRate: Double = 48000,
-                                     settings: UpmixSettings, skip: Int = 0) -> [(speaker: String, energy: Double)] {
-        let up = Upmixer(sampleRate: sampleRate, settings: settings)
+                                     settings: UpmixSettings, skip: Int = 0,
+                                     renderer: Renderer = .classic) -> [(speaker: String, energy: Double)] {
+        let up = Upmixer(sampleRate: sampleRate, settings: settings, refined: renderer == .refined)
         let block = 512
         let outs = (0..<Upmixer.outputCount).map { _ in makeBuffer(block) }
         let table = UnsafeMutablePointer<UnsafeMutablePointer<Float>>.allocate(capacity: outs.count)
@@ -57,6 +59,8 @@ public enum Diagnostics {
         let total = Int(seconds * sampleRate)
         let head = HeadRenderer(speakers: [speaker], sampleRate: sampleRate, maxFrames: block, renderer: renderer)
         let classicRoom = Room(sampleRate: sampleRate)
+        classicRoom.muteEarly = part == .late
+        classicRoom.muteLate = part == .early
         let refinedRoom = RefinedRoom(sampleRate: sampleRate)
         refinedRoom.muteEarly = part == .late
         refinedRoom.muteLate = part == .early
@@ -85,7 +89,7 @@ public enum Diagnostics {
             if renderer == .refined {
                 refinedRoom.process(sendL: sl, sendR: sr, lfe: nil, addingTo: rl, rr, frames: n)
             } else {
-                classicRoom.process(sendL: sl, sendR: sr, addingTo: rl, rr, frames: n, renderer: .classic)
+                classicRoom.process(sendL: sl, sendR: sr, addingTo: rl, rr, frames: n)
             }
             direct[0] += UnsafeBufferPointer(start: dl, count: n); direct[1] += UnsafeBufferPointer(start: dr, count: n)
             room[0] += UnsafeBufferPointer(start: rl, count: n); room[1] += UnsafeBufferPointer(start: rr, count: n)
@@ -116,11 +120,23 @@ public enum Diagnostics {
             for i in stride(from: tail.count - 2, through: 0, by: -1) { tail[i] += tail[i + 1] }
             let top = tail[0]
             guard top > 0 else { return .nan }
-            func time(at dB: Double) -> Double {
-                let level = top * pow(10, dB / 10)
-                return Double(tail.firstIndex { $0 < level } ?? tail.count) / sampleRate
+            // ISO 3382 T30: linear least-squares fit of the Schroeder decay curve (in dB)
+            // across the −5 dB to −35 dB region, extrapolated to −60 dB.
+            let lo = top * pow(10, -35.0 / 10.0), hi = top * pow(10, -5.0 / 10.0)
+            var count = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0
+            for i in 0..<tail.count {
+                let v = tail[i]
+                if v <= hi && v >= lo && v > 0 {
+                    let x = Double(i) / sampleRate
+                    let y = 10 * log10(v / top)
+                    count += 1; sx += x; sy += y; sxx += x * x; sxy += x * y
+                }
             }
-            return 60 * (time(at: -35) - time(at: -5)) / 30
+            guard count >= 2 else { return .nan }
+            let denom = count * sxx - sx * sx
+            guard denom > 0 else { return .nan }
+            let slope = (count * sxy - sx * sy) / denom
+            return slope < 0 ? -60.0 / slope : .nan
         }
     }
 

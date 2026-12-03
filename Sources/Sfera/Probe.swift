@@ -58,9 +58,16 @@ enum Probe {
         window.orderFrontRegardless()
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         let view = host.view
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { print("snapshot: failed"); exit(1) }
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
+            print("snapshot (window): failed to create bitmap"); exit(1)
+        }
         view.cacheDisplay(in: view.bounds, to: rep)
-        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+        guard let png = rep.representation(using: .png, properties: [:]) else {
+            print("snapshot (window): PNG encoding failed"); exit(1)
+        }
+        do { try png.write(to: URL(fileURLWithPath: path)) } catch {
+            print("snapshot (window): \(error)"); exit(1)
+        }
         print("snapshot (window): \(path) (\(Int(view.bounds.width))×\(Int(view.bounds.height)) pt)")
     }
 
@@ -82,15 +89,19 @@ enum Probe {
         print("surround-probe: \(Devices.name(loop)) → \(Devices.name(out)) · microphone permission: \(permission)")
 
         // Sfera parks BlackHole's slider at −32 dB; the tones must arrive at full level.
-        let loopVolume = Devices.volumeScalar(loop)
+        let loopVolume = Devices.captureVolumeState(loop)
+        func restoreLoop() {
+            if let loopVolume { Devices.restoreVolumeState(loopVolume, on: loop) }
+        }
         Devices.setVolume(1, unmute: loop)
         var settings = LiveSettings()
         settings.outputGainDB = -90
         let channels = min(16, Devices.channels(loop, scope: kAudioObjectPropertyScopeInput))
-        let recorder = ProbeRecorder(channels: channels, frames: 48000 * 4)
+        let maxRate = max(48000.0, Devices.nominalRate(loop), Devices.nominalRate(out))
+        let recorder = ProbeRecorder(channels: channels, frames: Int(ceil(maxRate)) * 4)
         let session: Session
         do { session = try Session(source: .loopback(loop), output: out, settings: settings, probe: recorder) } catch {
-            if let loopVolume { Devices.setVolume(loopVolume, unmute: loop) }
+            restoreLoop()
             print("surround-probe: FAILED to start · \(error.localizedDescription)"); exit(1)
         }
         let rate = session.sampleRate
@@ -99,12 +110,16 @@ enum Probe {
         // Writer: an IOProc on BlackHole's output side (what a player would do).
         let phase = UnsafeMutablePointer<Double>.allocate(capacity: channels)
         phase.initialize(repeating: 0, count: channels)
+        defer { phase.deallocate() }
         var writer: AudioDeviceIOProcID?
-        let status = AudioDeviceCreateIOProcIDWithBlock(&writer, loop, DispatchQueue(label: "probe.write")) { _, _, _, output, _ in
+        let createStatus = AudioDeviceCreateIOProcIDWithBlock(&writer, loop, DispatchQueue(label: "probe.write")) { _, _, _, output, _ in
             let buffers = UnsafeMutableAudioBufferListPointer(output)
+            for buffer in buffers {
+                if let d = buffer.mData { memset(d, 0, Int(buffer.mDataByteSize)) }
+            }
             guard let buffer = buffers.first, let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { return }
-            let stride = Int(buffer.mNumberChannels)
-            let frames = Int(buffer.mDataByteSize) / (stride * 4)
+            let stride = Int(max(1, buffer.mNumberChannels))
+            let frames = Int(buffer.mDataByteSize) / (stride * MemoryLayout<Float>.size)
             for f in 0..<frames {
                 for c in 0..<stride {
                     guard c < channels else { data[f * stride + c] = 0; continue }
@@ -113,19 +128,31 @@ enum Probe {
                 }
             }
         }
-        guard status == noErr, let writer, AudioDeviceStart(loop, writer) == noErr else {
-            if let loopVolume { Devices.setVolume(loopVolume, unmute: loop) }
-            print("surround-probe: couldn't play into \(Devices.name(loop)) (\(status))"); exit(1)
+        guard createStatus == noErr, let writer else {
+            session.stop()
+            if let props = session.priorProperties { Session.restoreDeviceProperties(props) }
+            restoreLoop()
+            print("surround-probe: couldn't create writer on \(Devices.name(loop)) (\(createStatus))"); exit(1)
         }
+        let startStatus = AudioDeviceStart(loop, writer)
+        guard startStatus == noErr else {
+            AudioDeviceDestroyIOProcID(loop, writer)
+            session.stop()
+            if let props = session.priorProperties { Session.restoreDeviceProperties(props) }
+            restoreLoop()
+            print("surround-probe: couldn't start writer on \(Devices.name(loop)) (\(startStatus))"); exit(1)
+        }
+        let targetFrames = min(recorder.capacity, Int(rate * 4))
         let started = Date()
-        while recorder.frames < recorder.capacity, Date().timeIntervalSince(started) < 6 { Thread.sleep(forTimeInterval: 0.05) }
+        while recorder.frames < targetFrames, Date().timeIntervalSince(started) < 6 { Thread.sleep(forTimeInterval: 0.05) }
         let kind = session.spatializer.incoming
         let outPeak = session.spatializer.outputPeak
         let callbacks = session.callbacks
         AudioDeviceStop(loop, writer)
         AudioDeviceDestroyIOProcID(loop, writer)
         session.stop()
-        if let loopVolume { Devices.setVolume(loopVolume, unmute: loop) }
+        if let props = session.priorProperties { Session.restoreDeviceProperties(props) }
+        restoreLoop()
 
         // Last second of the recording: which tone dominates each channel (Goertzel)?
         let n = recorder.frames
@@ -199,10 +226,11 @@ enum Probe {
         let real = Devices.isPhysicalOutput(original) && !Devices.isSpeakerOutput(original) ? original
             : wearable ?? (Devices.isPhysicalOutput(original) ? original : Devices.physicalOutputs().first)
         guard let real else { print("route-probe: no output device"); exit(2) }
-        let loopVolume = Devices.volumeScalar(loop)
+        let loopVolume = Devices.captureVolumeState(loop)
+        let originalLoopScalar = Devices.volumeScalar(loop)
         func restore() {
             Devices.setDefaultOutput(original)
-            if let loopVolume { Devices.setVolume(loopVolume, unmute: loop) }
+            if let loopVolume { Devices.restoreVolumeState(loopVolume, on: loop) }
         }
 
         func pump(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
@@ -244,12 +272,19 @@ enum Probe {
         pump(1.5)
         s = state()
         check("pick \(Devices.name(loop)) again", Devices.defaultOutput() == loop && model.route == .loopback && model.sessionOutput == real && running(), s)
+        check("BlackHole volume reset on return", abs((Devices.volumeScalar(loop) ?? 0) - Controller.loopbackStartVolume) < 0.01,
+              String(format: "%.2f", Devices.volumeScalar(loop) ?? -1))
 
         model.stop()
         pump(0.5)
         check("stop", Devices.defaultOutput() == real && model.route == .none,
               "Mac → \(Devices.defaultOutput().map(Devices.name) ?? "none")")
+        if let originalLoopScalar {
+            check("BlackHole volume restored on stop", abs((Devices.volumeScalar(loop) ?? -1) - originalLoopScalar) < 0.02,
+                  String(format: "%.2f (expected %.2f)", Devices.volumeScalar(loop) ?? -1, originalLoopScalar))
+        }
 
+        model.shutdown()
         restore()
         print(failures == 0 ? "route-probe: all steps passed" : "route-probe: \(failures) step(s) FAILED (see ~/Library/Logs/Sfera.log)")
         exit(failures == 0 ? 0 : 1)
@@ -326,19 +361,27 @@ enum Probe {
                 ?? Devices.physicalOutputs().first else { print("tap-probe: no output device"); exit(2) }
         var settings = LiveSettings()
         settings.outputGainDB = -90
-        let recorder = ProbeRecorder(channels: 2, frames: 48000 * 3)
+        let maxRate = max(48000.0, Devices.nominalRate(out))
+        let recorder = ProbeRecorder(channels: 2, frames: Int(ceil(maxRate)) * 3)
         let session: Session
         do { session = try Session(source: .tap, output: out, settings: settings, probe: recorder) } catch {
             print("tap-probe: FAILED to start · \(error.localizedDescription)"); exit(1)
         }
         Thread.sleep(forTimeInterval: 2)
         let callbacks = session.callbacks, rate = session.sampleRate
+        let peaks = session.spatializer.takePeaks()
+        let playing = Devices.playingProcesses()
         session.stop()
         var peak: Float = 0
         for c in 0..<2 { for i in 0..<recorder.frames { peak = max(peak, abs(recorder.data[c][i])) } }
-        print(String(format: "tap-probe: %@ · %.0f Hz · %d IO cycles in 2 s · input peak %.3f%@", Devices.name(out), rate, callbacks, peak,
-                     peak == 0 ? " (silent: nothing playing, or audio-capture permission not granted)" : ""))
-        exit(callbacks > 0 ? 0 : 1)
+        let requireSignal = CommandLine.arguments.contains("--require-signal")
+        print(String(format: "tap-probe: %@ · %.0f Hz · %d IO cycles in 2 s · input peak %.3f · output peak %.3g%@",
+                     Devices.name(out), rate, callbacks, peak, peaks.output,
+                     peak == 0 ? (playing.isEmpty ? " (silent: no other app playing)" : " (FAILED: \(PlayerWatch.describe(playing)) playing, tap captured silence — check Screen & System Audio Recording permission)") : ""))
+        if callbacks == 0 { exit(1) }
+        if peak > 0 { exit(peaks.output > 0 ? 0 : 1) }
+        if !playing.isEmpty { exit(1) }
+        exit(requireSignal ? 2 : 0)
     }
 
     // MARK: CPU
@@ -357,18 +400,43 @@ enum Probe {
         let rate = session.sampleRate
         var writer: AudioDeviceIOProcID?
         let silent = CommandLine.arguments.contains("--silent")
-        AudioDeviceCreateIOProcIDWithBlock(&writer, loop, DispatchQueue(label: "probe.write")) { _, _, _, output, _ in
-            let b = UnsafeMutableAudioBufferListPointer(output)
-            guard !silent, let buffer = b.first, let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { return }
-            let stride = Int(buffer.mNumberChannels)
-            for f in 0..<Int(buffer.mDataByteSize) / (stride * 4) {
-                let x = Float(0.1 * sin(phase)) + Float.random(in: -0.02...0.02)
-                data[f * stride] = x
-                data[f * stride + 1] = x * 0.7
-                phase += 2 * .pi * 440 / rate
+        if !silent {
+            let createStatus = AudioDeviceCreateIOProcIDWithBlock(&writer, loop, DispatchQueue(label: "probe.write")) { _, _, _, output, _ in
+                let b = UnsafeMutableAudioBufferListPointer(output)
+                for buffer in b {
+                    if let d = buffer.mData { memset(d, 0, Int(buffer.mDataByteSize)) }
+                }
+                guard let buffer = b.first, let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { return }
+                let stride = Int(max(1, buffer.mNumberChannels))
+                let frames = Int(buffer.mDataByteSize) / (stride * MemoryLayout<Float>.size)
+                let planarR: UnsafeMutablePointer<Float>? = (stride == 1 && b.count >= 2)
+                    ? b[1].mData?.assumingMemoryBound(to: Float.self) : nil
+                let planarRFrames = (stride == 1 && b.count >= 2 && planarR != nil)
+                    ? Int(b[1].mDataByteSize) / (Int(max(1, b[1].mNumberChannels)) * MemoryLayout<Float>.size) : 0
+                for f in 0..<frames {
+                    let x = Float(0.1 * sin(phase)) + Float.random(in: -0.02...0.02)
+                    data[f * stride] = x
+                    if stride >= 2 {
+                        data[f * stride + 1] = x * 0.7
+                    } else if let planarR, f < planarRFrames {
+                        planarR[f] = x * 0.7
+                    }
+                    phase += 2 * .pi * 440 / rate
+                }
+            }
+            guard createStatus == noErr, let w = writer else {
+                session.stop()
+                if let props = session.priorProperties { Session.restoreDeviceProperties(props) }
+                print("cpu-probe: couldn't create signal writer on \(Devices.name(loop)) (\(createStatus))"); exit(1)
+            }
+            let startStatus = AudioDeviceStart(loop, w)
+            guard startStatus == noErr else {
+                AudioDeviceDestroyIOProcID(loop, w)
+                session.stop()
+                if let props = session.priorProperties { Session.restoreDeviceProperties(props) }
+                print("cpu-probe: couldn't start signal writer on \(Devices.name(loop)) (\(startStatus))"); exit(1)
             }
         }
-        if let writer { AudioDeviceStart(loop, writer) }
         Thread.sleep(forTimeInterval: 1)
         func cpu() -> Double {
             var usage = rusage()
@@ -382,5 +450,6 @@ enum Probe {
         print(String(format: "cpu-probe: %@ · %@ · %.2f%% of one core over %.0f s (includes the probe's own tone writer)",
                      silent ? "silence" : "stereo into BlackHole", session.spatializer.incoming, 100 * used / wall, wall))
         session.stop()
+        if let props = session.priorProperties { Session.restoreDeviceProperties(props) }
     }
 }

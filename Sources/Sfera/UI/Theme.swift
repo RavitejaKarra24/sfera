@@ -45,6 +45,7 @@ struct SectionLabel: View {
 /// Capsule on/off switch (drawn, so it matches the panel and renders in snapshots).
 struct Switch: View {
     @Binding var isOn: Bool
+    var label: String = ""
     var size: CGFloat = 1
 
     var body: some View {
@@ -63,8 +64,9 @@ struct Switch: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(isOn ? "On" : "Off")
-        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(label.isEmpty ? "Switch" : label)
+        .accessibilityValue(isOn ? "On" : "Off")
+        .accessibilityAddTraits(.isToggle)
     }
 }
 
@@ -102,6 +104,7 @@ struct Segmented<Value: Hashable>: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
             }
         }
         .padding(2)
@@ -118,34 +121,42 @@ struct TuningSlider: View {
     let title: String
     @Binding var value: Double
     var range: ClosedRange<Double> = 0...1
-    var format: (Double) -> String = { "\(Int(($0 * 100).rounded())) %" }
+    var format: (Double) -> String = { v in
+        guard v.isFinite else { return "–" }
+        let clamped = min(max((v * 100).rounded(), -1_000_000), 1_000_000)
+        return "\(Int(clamped)) %"
+    }
 
     var body: some View {
+        let clampedValue = value.isFinite ? min(max(value, range.lowerBound), range.upperBound) : range.lowerBound
         VStack(alignment: .leading, spacing: 7) {
             HStack {
                 Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.text)
                 Spacer()
-                Text(format(value))
+                Text(format(clampedValue))
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
                     .foregroundStyle(Theme.secondary)
             }
             GeometryReader { geo in
-                let fraction = (value - range.lowerBound) / (range.upperBound - range.lowerBound)
-                let x = CGFloat(fraction) * geo.size.width
+                let width = max(0, geo.size.width)
+                let span = range.upperBound - range.lowerBound
+                let fraction = span > 0 ? min(max((clampedValue - range.lowerBound) / span, 0), 1) : 0
+                let x = CGFloat(fraction) * width
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.white.opacity(0.09)).frame(height: 4)
-                    Capsule().fill(Theme.accent).frame(width: max(4, x), height: 4)
+                    Capsule().fill(Theme.accent).frame(width: min(max(4, x), width), height: 4)
                     Circle()
                         .fill(Color.white)
                         .frame(width: 14, height: 14)
                         .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
-                        .offset(x: min(max(0, x - 7), geo.size.width - 14))
+                        .offset(x: min(max(0, x - 7), max(0, width - 14)))
                 }
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 0).onChanged { g in
-                    let f = min(max(0, g.location.x / geo.size.width), 1)
-                    let v = range.lowerBound + Double(f) * (range.upperBound - range.lowerBound)
+                    guard width > 0 else { return }
+                    let f = min(max(0, g.location.x / width), 1)
+                    let v = range.lowerBound + Double(f) * span
                     value = (v * 100).rounded() / 100
                 })
             }
@@ -153,7 +164,7 @@ struct TuningSlider: View {
         }
         .accessibilityElement()
         .accessibilityLabel(title)
-        .accessibilityValue(format(value))
+        .accessibilityValue(format(clampedValue))
         .accessibilityAdjustableAction { direction in
             let step = (range.upperBound - range.lowerBound) / 20
             value = min(max(value + (direction == .increment ? step : -step), range.lowerBound), range.upperBound)

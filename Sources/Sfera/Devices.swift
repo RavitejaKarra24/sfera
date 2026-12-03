@@ -2,14 +2,16 @@ import Accelerate
 import AppKit
 import CoreAudio
 import Foundation
+import Synchronization
 
 /// Core Audio device helpers: lookup, routing, rates, volume, listeners.
 enum Devices {
     static let system = AudioObjectID(kAudioObjectSystemObject)
 
     static func address(_ selector: AudioObjectPropertySelector,
-                        _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
-        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+                        _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+                        _ element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
     }
 
     static func all() -> [AudioDeviceID] {
@@ -196,12 +198,24 @@ enum Devices {
     /// returns the peak, or nil if it couldn't be read. Tells "the player sends silence"
     /// apart from "BlackHole carries sound but Sfera's route reads silence". Blocks.
     static func directInputPeak(_ device: AudioDeviceID, seconds: Double) -> Float? {
+        // Lock-free aggregation on the diagnostic IOProc thread.
         final class Peak: @unchecked Sendable {
-            private let lock = NSLock()
-            private var value: Float = 0
-            private(set) var cycles = 0
-            func raise(_ x: Float) { lock.lock(); value = max(value, x.isFinite ? x : 0); cycles += 1; lock.unlock() }
-            var result: (Float, Int) { lock.lock(); defer { lock.unlock() }; return (value, cycles) }
+            private let bits = Atomic<UInt32>(0)
+            private let cycleCount = Atomic<Int>(0)
+            func raise(_ x: Float) {
+                cycleCount.add(1, ordering: .relaxed)
+                guard x > 0, x.isFinite else { return }
+                let desired = x.bitPattern
+                var current = bits.load(ordering: .relaxed)
+                while desired > current {
+                    let (exchanged, original) = bits.compareExchange(expected: current, desired: desired, ordering: .relaxed)
+                    if exchanged { return }
+                    current = original
+                }
+            }
+            var result: (Float, Int) {
+                (Float(bitPattern: bits.load(ordering: .acquiring)), cycleCount.load(ordering: .acquiring))
+            }
         }
         let peak = Peak()
         var proc: AudioDeviceIOProcID?
@@ -250,7 +264,8 @@ enum Devices {
         var a = address(kAudioDevicePropertyNominalSampleRate)
         var rate: Float64 = 0
         var size = UInt32(MemoryLayout<Float64>.size)
-        AudioObjectGetPropertyData(device, &a, 0, nil, &size, &rate)
+        // 0 means unknown: a failed read, or a value no device runs at.
+        guard AudioObjectGetPropertyData(device, &a, 0, nil, &size, &rate) == noErr, rate.isFinite, rate > 0 else { return 0 }
         return rate
     }
 
@@ -280,39 +295,147 @@ enum Devices {
 
     // MARK: Volume
 
+    /// Saved volume and mute controls for one specific device UID (both scopes, main and per-channel).
+    struct VolumeState: Codable, Equatable, Sendable {
+        struct ScopeState: Codable, Equatable, Sendable {
+            var volumes: [UInt32: Float32] = [:]
+            var mutes: [UInt32: Bool] = [:]
+            var isEmpty: Bool { volumes.isEmpty && mutes.isEmpty }
+        }
+        let uid: String
+        var output = ScopeState()
+        var input = ScopeState()
+        var isEmpty: Bool { output.isEmpty && input.isEmpty }
+    }
+
+    private static func volumeElements(_ device: AudioDeviceID, scope: AudioObjectPropertyScope) -> [AudioObjectPropertyElement] {
+        let count = channels(device, scope: scope)
+        return [kAudioObjectPropertyElementMain] + (count > 0 ? (1...UInt32(count)).map { $0 } : [])
+    }
+
+    private static func isSettable(_ device: AudioDeviceID, _ addr: inout AudioObjectPropertyAddress) -> Bool {
+        var settable: DarwinBoolean = false
+        return AudioObjectHasProperty(device, &addr)
+            && AudioObjectIsPropertySettable(device, &addr, &settable) == noErr
+            && settable.boolValue
+    }
+
     static func volumeDB(_ device: AudioDeviceID) -> Double? {
-        var a = address(kAudioDevicePropertyVolumeDecibels, kAudioObjectPropertyScopeOutput)
-        var value: Float32 = 0
-        var size = UInt32(MemoryLayout<Float32>.size)
-        guard AudioObjectGetPropertyData(device, &a, 0, nil, &size, &value) == noErr else { return nil }
-        return Double(value)
+        for element in volumeElements(device, scope: kAudioObjectPropertyScopeOutput) {
+            var a = address(kAudioDevicePropertyVolumeDecibels, kAudioObjectPropertyScopeOutput, element)
+            var value: Float32 = 0
+            var size = UInt32(MemoryLayout<Float32>.size)
+            if AudioObjectHasProperty(device, &a),
+               AudioObjectGetPropertyData(device, &a, 0, nil, &size, &value) == noErr {
+                return Double(value)
+            }
+        }
+        return nil
     }
 
     static func volumeScalar(_ device: AudioDeviceID) -> Float32? {
-        var a = address(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput)
-        var value: Float32 = 0
-        var size = UInt32(MemoryLayout<Float32>.size)
-        guard AudioObjectGetPropertyData(device, &a, 0, nil, &size, &value) == noErr else { return nil }
-        return value
-    }
-
-    /// Sets the volume slider (0…1) and unmutes, on every scope that has the controls.
-    /// A loopback's volume scales what it carries (BlackHole: linear in dB, 50 % = −32 dB).
-    static func setVolume(_ scalar: Float32, unmute device: AudioDeviceID) {
-        for scope in [kAudioObjectPropertyScopeOutput, kAudioObjectPropertyScopeInput] {
-            var v = address(kAudioDevicePropertyVolumeScalar, scope)
-            var settable: DarwinBoolean = false
-            if AudioObjectHasProperty(device, &v), AudioObjectIsPropertySettable(device, &v, &settable) == noErr, settable.boolValue {
-                var value = scalar
-                AudioObjectSetPropertyData(device, &v, 0, nil, UInt32(MemoryLayout<Float32>.size), &value)
-            }
-            var m = address(kAudioDevicePropertyMute, scope)
-            settable = false
-            if AudioObjectHasProperty(device, &m), AudioObjectIsPropertySettable(device, &m, &settable) == noErr, settable.boolValue {
-                var off: UInt32 = 0
-                AudioObjectSetPropertyData(device, &m, 0, nil, UInt32(MemoryLayout<UInt32>.size), &off)
+        for element in volumeElements(device, scope: kAudioObjectPropertyScopeOutput) {
+            var a = address(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, element)
+            var value: Float32 = 0
+            var size = UInt32(MemoryLayout<Float32>.size)
+            if AudioObjectHasProperty(device, &a),
+               AudioObjectGetPropertyData(device, &a, 0, nil, &size, &value) == noErr {
+                return value
             }
         }
+        return nil
+    }
+
+    /// Captures all settable volume and mute controls (main + per-channel) across output and input scopes.
+    static func captureVolumeState(_ device: AudioDeviceID) -> VolumeState? {
+        guard let uid = uid(device) else { return nil }
+        func capture(scope: AudioObjectPropertyScope) -> VolumeState.ScopeState {
+            var s = VolumeState.ScopeState()
+            for element in volumeElements(device, scope: scope) {
+                var v = address(kAudioDevicePropertyVolumeScalar, scope, element)
+                if isSettable(device, &v) {
+                    var value: Float32 = 0
+                    var size = UInt32(MemoryLayout<Float32>.size)
+                    if AudioObjectGetPropertyData(device, &v, 0, nil, &size, &value) == noErr, value.isFinite {
+                        s.volumes[element] = value
+                    }
+                }
+                var m = address(kAudioDevicePropertyMute, scope, element)
+                if isSettable(device, &m) {
+                    var muted: UInt32 = 0
+                    var size = UInt32(MemoryLayout<UInt32>.size)
+                    if AudioObjectGetPropertyData(device, &m, 0, nil, &size, &muted) == noErr {
+                        s.mutes[element] = muted != 0
+                    }
+                }
+            }
+            return s
+        }
+        var state = VolumeState(uid: uid)
+        state.output = capture(scope: kAudioObjectPropertyScopeOutput)
+        state.input = capture(scope: kAudioObjectPropertyScopeInput)
+        return state
+    }
+
+    /// Sets the volume slider (0…1) and unmutes, on every scope (falling back to per-channel
+    /// controls when the main element isn't settable). Returns true if no settable write failed.
+    @discardableResult
+    static func setVolume(_ scalar: Float32, unmute device: AudioDeviceID) -> Bool {
+        let clamped = min(max(scalar, 0), 1)
+        var ok = true
+        for scope in [kAudioObjectPropertyScopeOutput, kAudioObjectPropertyScopeInput] {
+            let elements = volumeElements(device, scope: scope)
+            var mainVol = address(kAudioDevicePropertyVolumeScalar, scope, kAudioObjectPropertyElementMain)
+            let volTargets: [AudioObjectPropertyElement] = isSettable(device, &mainVol) ? [kAudioObjectPropertyElementMain] : Array(elements.dropFirst())
+            for el in volTargets {
+                var v = address(kAudioDevicePropertyVolumeScalar, scope, el)
+                guard isSettable(device, &v) else { continue }
+                var value = clamped
+                if AudioObjectSetPropertyData(device, &v, 0, nil, UInt32(MemoryLayout<Float32>.size), &value) != noErr {
+                    ok = false
+                }
+            }
+            // Unmute main AND any per-channel mute controls so individual channels can't stay muted.
+            for el in elements {
+                var m = address(kAudioDevicePropertyMute, scope, el)
+                guard isSettable(device, &m) else { continue }
+                var off: UInt32 = 0
+                if AudioObjectSetPropertyData(device, &m, 0, nil, UInt32(MemoryLayout<UInt32>.size), &off) != noErr {
+                    ok = false
+                }
+            }
+        }
+        return ok
+    }
+
+    /// Restores a previously captured VolumeState (exact volumes and mute states per scope/element).
+    @discardableResult
+    static func restoreVolumeState(_ state: VolumeState, on device: AudioDeviceID) -> Bool {
+        var ok = true
+        func restore(_ s: VolumeState.ScopeState, scope: AudioObjectPropertyScope) {
+            // Apply main element first, then per-channel overrides.
+            for element in s.volumes.keys.sorted() {
+                guard let saved = s.volumes[element] else { continue }
+                var v = address(kAudioDevicePropertyVolumeScalar, scope, element)
+                guard isSettable(device, &v) else { continue }
+                var value = min(max(saved, 0), 1)
+                if AudioObjectSetPropertyData(device, &v, 0, nil, UInt32(MemoryLayout<Float32>.size), &value) != noErr {
+                    ok = false
+                }
+            }
+            for element in s.mutes.keys.sorted() {
+                guard let saved = s.mutes[element] else { continue }
+                var m = address(kAudioDevicePropertyMute, scope, element)
+                guard isSettable(device, &m) else { continue }
+                var val: UInt32 = saved ? 1 : 0
+                if AudioObjectSetPropertyData(device, &m, 0, nil, UInt32(MemoryLayout<UInt32>.size), &val) != noErr {
+                    ok = false
+                }
+            }
+        }
+        restore(state.output, scope: kAudioObjectPropertyScopeOutput)
+        restore(state.input, scope: kAudioObjectPropertyScopeInput)
+        return ok
     }
 
     // MARK: Listeners (delivered on the main queue)
@@ -321,9 +444,11 @@ enum Devices {
         private let object: AudioObjectID
         private var addr: AudioObjectPropertyAddress
         private let block: AudioObjectPropertyListenerBlock
-        init?(object: AudioObjectID, selector: AudioObjectPropertySelector, handler: @escaping @Sendable () -> Void) {
+        init?(object: AudioObjectID, selector: AudioObjectPropertySelector,
+              scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+              handler: @escaping @Sendable () -> Void) {
             self.object = object
-            addr = Devices.address(selector)
+            addr = Devices.address(selector, scope)
             block = { _, _ in handler() }
             guard AudioObjectAddPropertyListenerBlock(object, &addr, .main, block) == noErr else { return nil }
         }
@@ -342,6 +467,9 @@ enum Devices {
     static func onAliveChange(_ device: AudioDeviceID, _ h: @escaping @Sendable () -> Void) -> Listener? {
         Listener(object: device, selector: kAudioDevicePropertyDeviceIsAlive, handler: h)
     }
+    static func onDataSourceChange(_ device: AudioDeviceID, _ h: @escaping @Sendable () -> Void) -> Listener? {
+        Listener(object: device, selector: kAudioDevicePropertyDataSource, scope: kAudioObjectPropertyScopeOutput, handler: h)
+    }
     /// The device missed an IO deadline (a dropout).
     static func onOverload(_ device: AudioDeviceID, _ h: @escaping @Sendable () -> Void) -> Listener? {
         Listener(object: device, selector: kAudioDeviceProcessorOverload, handler: h)
@@ -355,13 +483,14 @@ enum Devices {
 
     // MARK: Process objects
 
-    static func processObject(pid: pid_t) -> AudioObjectID {
+    static func processObject(pid: pid_t) -> (object: AudioObjectID, status: OSStatus) {
         var a = address(kAudioHardwarePropertyTranslatePIDToProcessObject)
         var pid = pid
         var object = AudioObjectID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioObjectID>.size)
-        AudioObjectGetPropertyData(system, &a, UInt32(MemoryLayout<pid_t>.size), &pid, &size, &object)
-        return object
+        let status = AudioObjectGetPropertyData(system, &a, UInt32(MemoryLayout<pid_t>.size), &pid, &size, &object)
+        guard status == noErr else { return (AudioObjectID(kAudioObjectUnknown), status) }
+        return (object, status)
     }
 }
 
@@ -369,6 +498,11 @@ enum Devices {
 /// bed channel instead of a stereo fallback: L R C LFE Ls Rs Lrs Rrs Lw Rw Ltf Rtf Ts Vhc
 /// Ltr Rtr. Same labels as the Downmix app, so the two never fight over the device.
 enum LoopbackLayout {
+    struct Saved: Sendable {
+        let output: Data?
+        let input: Data?
+    }
+
     static let labels: [AudioChannelLabel] = [
         kAudioChannelLabel_Left, kAudioChannelLabel_Right, kAudioChannelLabel_Center, kAudioChannelLabel_LFEScreen,
         kAudioChannelLabel_LeftSurround, kAudioChannelLabel_RightSurround,
@@ -378,6 +512,32 @@ enum LoopbackLayout {
         kAudioChannelLabel_TopCenterSurround, kAudioChannelLabel_VerticalHeightCenter,
         kAudioChannelLabel_TopBackLeft, kAudioChannelLabel_TopBackRight,
     ]
+
+    static func capture(from device: AudioDeviceID) -> Saved {
+        func read(_ scope: AudioObjectPropertyScope) -> Data? {
+            var a = Devices.address(kAudioDevicePropertyPreferredChannelLayout, scope)
+            var size: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(device, &a, 0, nil, &size) == noErr, size > 0 else { return nil }
+            var data = Data(count: Int(size))
+            let status = data.withUnsafeMutableBytes { AudioObjectGetPropertyData(device, &a, 0, nil, &size, $0.baseAddress!) }
+            return status == noErr ? data.prefix(Int(size)) : nil
+        }
+        return Saved(output: read(kAudioObjectPropertyScopeOutput), input: read(kAudioObjectPropertyScopeInput))
+    }
+
+    @discardableResult
+    static func restore(_ saved: Saved, on device: AudioDeviceID) -> Bool {
+        var ok = true
+        for (scope, data) in [(kAudioObjectPropertyScopeOutput, saved.output), (kAudioObjectPropertyScopeInput, saved.input)] {
+            guard let data, !data.isEmpty else { continue }
+            var a = Devices.address(kAudioDevicePropertyPreferredChannelLayout, scope)
+            var settable: DarwinBoolean = false
+            guard AudioObjectIsPropertySettable(device, &a, &settable) == noErr, settable.boolValue else { ok = false; continue }
+            let status = data.withUnsafeBytes { AudioObjectSetPropertyData(device, &a, 0, nil, UInt32(data.count), $0.baseAddress!) }
+            if status != noErr { ok = false }
+        }
+        return ok
+    }
 
     @discardableResult
     static func install(on device: AudioDeviceID) -> Bool {

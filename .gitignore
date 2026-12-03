@@ -5,3 +5,5 @@ Icon.png
 Icon.iconset/
 docs/self-check.json
 .DS_Store
+bug_report_by_gemini.md
+bug_report_by_oai.md

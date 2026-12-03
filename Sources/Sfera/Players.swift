@@ -19,21 +19,32 @@ final class PlayerWatch {
     private var scanning = false
     private var dirty = false
     private var running = false
+    private var generation = 0
 
     var isRunning: Bool { running }
 
     func start() {
         guard !running else { return }
         running = true
+        generation += 1
         listListener = Devices.onProcessListChange { [weak self] in Task { @MainActor in self?.processesChanged() } }
         processesChanged()
     }
 
     func stop() {
+        generation += 1
         running = false
+        scanning = false
+        dirty = false
         listListener = nil
         processListeners = [:]
         players = []
+    }
+
+    /// Re-queries player output destinations (e.g. after a default-output or device-list change).
+    func refresh() {
+        guard running else { return }
+        scan()
     }
 
     /// Everyone playing into `device`.
@@ -65,15 +76,16 @@ final class PlayerWatch {
         guard !scanning else { return }
         scanning = true
         dirty = false
+        let gen = generation
         queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             let found = Devices.playingProcesses()
-            Task { @MainActor in self?.scanned(found) }
+            Task { @MainActor in self?.scanned(found, generation: gen) }
         }
     }
 
-    private func scanned(_ found: [Devices.Player]) {
+    private func scanned(_ found: [Devices.Player], generation: Int) {
+        guard generation == self.generation, running else { return }
         scanning = false
-        guard running else { return }
         let old = players
         if found != old {
             players = found

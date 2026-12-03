@@ -31,11 +31,17 @@ final class Upmixer {
     ]
 
     let latency = Upmixer.fftSize
+    var refined: Bool {
+        didSet { if refined != oldValue { lfeFilter.reset() } }
+    }
 
     private let n = Upmixer.fftSize, hop = Upmixer.hop, half = Upmixer.fftSize / 2
     private let log2n: vDSP_Length
     private let setup: FFTSetup
     private let alpha: Float
+    /// Refined: rate-stable time-domain LFE low-pass (120 Hz, double precision) so sub-bass
+    /// is preserved at 176.4/192 kHz where a 2048-point FFT has 93.75 Hz bin spacing.
+    private var lfeFilter: Biquad64
 
     private let window: UnsafeMutablePointer<Float>
     private let histL: UnsafeMutablePointer<Float>, histR: UnsafeMutablePointer<Float>
@@ -74,11 +80,13 @@ final class Upmixer {
     }
     private var gains = Gains()
 
-    init(sampleRate: Double, settings: UpmixSettings = UpmixSettings()) {
+    init(sampleRate: Double, settings: UpmixSettings = UpmixSettings(), refined: Bool = false) {
+        self.refined = refined
         let n = Upmixer.fftSize, half = n / 2, hop = Upmixer.hop
         log2n = vDSP_Length(log2(Double(n)))
         setup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))!
         alpha = Float(exp(-Double(hop) / (0.04 * sampleRate)))
+        lfeFilter = .lowPass(120, sampleRate: sampleRate)
 
         var all: [UnsafeMutablePointer<Float>] = []
         func buffer(_ count: Int, _ value: Float = 0) -> UnsafeMutablePointer<Float> {
@@ -168,6 +176,7 @@ final class Upmixer {
         vDSP_vclr(pLL, 1, vDSP_Length(half)); vDSP_vclr(pRR, 1, vDSP_Length(half))
         vDSP_vclr(cRe, 1, vDSP_Length(half)); vDSP_vclr(cIm, 1, vDSP_Length(half))
         vDSP_vclr(delayRing, 1, vDSP_Length(Slot.count * ringSize))
+        lfeFilter.reset()
         ringWrite = 0
         fill = 0
     }
@@ -218,7 +227,7 @@ final class Upmixer {
         let g = gains
         var unused: UInt32 = 0
         func skip(_ slot: Int, _ condition: Bool) { if condition { unused |= 1 << UInt32(slot) } }
-        skip(Slot.lfe, !g.lfe)
+        skip(Slot.lfe, refined || !g.lfe)
         skip(Slot.c, g.focus <= 0)
         skip(Slot.lss, g.side == 0); skip(Slot.rss, g.side == 0)
         skip(Slot.lrs, g.rear == 0); skip(Slot.rrs, g.rear == 0)
@@ -260,6 +269,20 @@ final class Upmixer {
                   ready.advanced(by: Slot.lss * hop), 1, vDSP_Length(hop))
         vDSP_vadd(ready.advanced(by: Slot.rss * hop), 1, ola.advanced(by: Slot.rssDirect * n), 1,
                   ready.advanced(by: Slot.rss * hop), 1, vDSP_Length(hop))
+
+        // Refined LFE: time-domain low-pass on the latency-aligned mono sum (histL/histR[0..<hop]
+        // plus one hop in `ready` equals `latency = n` samples).
+        if refined {
+            let lfeReady = ready.advanced(by: Slot.lfe * hop)
+            if g.lfe {
+                var f = lfeFilter
+                for i in 0..<hop { lfeReady[i] = f.process(0.5 * (histL[i] + histR[i])) }
+                lfeFilter = f
+            } else {
+                vDSP_vclr(lfeReady, 1, vDSP_Length(hop))
+                lfeFilter.reset()
+            }
+        }
 
         for slot in 0..<Slot.count {
             let p = ola.advanced(by: slot * n)
@@ -331,8 +354,15 @@ final class Upmixer {
 
             // Only in-phase direct sound is steered; anti-phase stays on L/R.
             let cMag = cMag2.squareRoot()
-            let cosPhase = pointwiseMax(zero, cr / cMag).replacing(with: 0, where: .!(cMag .> tiny))
-            let steer = focus * (one - 2 * l * r * (one - cosPhase))
+            let steer: V
+            if refined {
+                // Suppress anti-phase regardless of L/R level ratio; pure single-side (cMag == 0)
+                // remains eligible for widening. Focus is applied only in the centre zone below.
+                steer = pointwiseMax(zero, cr / cMag).replacing(with: one, where: .!(cMag .> tiny))
+            } else {
+                let cosPhase = pointwiseMax(zero, cr / cMag).replacing(with: 0, where: .!(cMag .> tiny))
+                steer = focus * (one - 2 * l * r * (one - cosPhase))
+            }
 
             // Steered source Ŝ: energy of both direct parts, phase of the weighted sum.
             let dlr = gDL * xlr, dli = gDL * xli, drr = gDR * xrr, dri = gDR * xri
@@ -348,16 +378,27 @@ final class Upmixer {
                 sumIm.replace(with: fIm, where: degenerate)
                 sumMag.replace(with: pointwiseMax((fRe * fRe + fIm * fIm).squareRoot(), V(repeating: 1e-30)), where: degenerate)
             }
-            let steerRoot = steer.squareRoot()
-            store(sMag * sumRe / sumMag * steerRoot, sRe, k)
-            store(sMag * sumIm / sumMag * steerRoot, sIm, k)
+            if refined {
+                store(sMag * sumRe / sumMag, sRe, k)
+                store(sMag * sumIm / sumMag, sIm, k)
+                // Default L/R front gain (no energy moved off L/R yet); step 4 reduces it
+                // by the exact power moved to Lss/C/Rss so L/R never double-adds coherently.
+                let mLk = (gDL * gDL + front2 * al * al).squareRoot().replacing(with: 0, where: .!live)
+                let mRk = (gDR * gDR + front2 * ar * ar).squareRoot().replacing(with: 0, where: .!live)
+                store(mLk, mL, k)
+                store(mRk, mR, k)
+            } else {
+                let steerRoot = steer.squareRoot()
+                store(sMag * sumRe / sumMag * steerRoot, sRe, k)
+                store(sMag * sumIm / sumMag * steerRoot, sIm, k)
 
-            // Front L/R: unsteered direct + front ambience, as uncorrelated energies.
-            let keep = one - steer
-            let mLk = (gDL * gDL * keep + front2 * al * al).squareRoot().replacing(with: 0, where: .!live)
-            let mRk = (gDR * gDR * keep + front2 * ar * ar).squareRoot().replacing(with: 0, where: .!live)
-            store(mLk, mL, k)
-            store(mRk, mR, k)
+                // Front L/R: unsteered direct + front ambience, as uncorrelated energies.
+                let keep = one - steer
+                let mLk = (gDL * gDL * keep + front2 * al * al).squareRoot().replacing(with: 0, where: .!live)
+                let mRk = (gDR * gDR * keep + front2 * ar * ar).squareRoot().replacing(with: 0, where: .!live)
+                store(mLk, mL, k)
+                store(mRk, mR, k)
+            }
 
             store(l.replacing(with: 1, where: .!live), vL, k)
             store(r.replacing(with: 0, where: .!live), vR, k)
@@ -368,7 +409,7 @@ final class Upmixer {
             for j in 0..<8 { active[k + j] = live[j] }
             steering .|= st .> zero
         }
-        let anySteer = any(steering)
+        let anySteer = any(steering) && (!refined || g.focus > 0 || g.maxAzimuth > 30)
 
         var usedLeft = false, usedRight = false
         if anySteer {
@@ -392,26 +433,69 @@ final class Upmixer {
             // 3. Constant-power pan gains for every bin at once.
             vvsincosf(sinB.advanced(by: 1), cosB.advanced(by: 1), x.advanced(by: 1), &n32)
 
-            // 4. Steered direct sound into the five frontal slots (zero where not steered).
+            // 4. Steered direct sound into the frontal slots (zero where not steered).
             let sl = Slot.lssDirect * half, ll = Slot.l * half, cc = Slot.c * half, rr = Slot.r * half, sr = Slot.rssDirect * half
-            for k in 1..<half where steerB[k] > 0 {
-                let lo = cosB[k], hi = sinB[k]
-                let re = sRe[k], im = sIm[k]
-                switch segment[k] {
-                case 0:
-                    outRe[sl + k] += lo * re; outIm[sl + k] += lo * im
-                    outRe[ll + k] += hi * re; outIm[ll + k] += hi * im
-                    if lo != 0 { usedLeft = true }
-                case 1:
-                    outRe[ll + k] += lo * re; outIm[ll + k] += lo * im
-                    outRe[cc + k] += hi * re; outIm[cc + k] += hi * im
-                case 2:
-                    outRe[cc + k] += lo * re; outIm[cc + k] += lo * im
-                    outRe[rr + k] += hi * re; outIm[rr + k] += hi * im
-                default:
-                    outRe[rr + k] += lo * re; outIm[rr + k] += lo * im
-                    outRe[sr + k] += hi * re; outIm[sr + k] += hi * im
-                    if hi != 0 { usedRight = true }
+            if refined {
+                let front2S = g.front * g.front
+                for k in 1..<half where steerB[k] > 0 {
+                    let phaseGate = steerB[k]
+                    let lo = cosB[k], hi = sinB[k]
+                    let re = sRe[k], im = sIm[k]
+                    let seg = segment[k]
+                    // Widening zones (seg 0/3) are controlled by width, independent of centre extraction;
+                    // centre zones (seg 1/2) are controlled by centre extraction.
+                    let st = (seg == 0 || seg == 3) ? phaseGate : g.focus * phaseGate
+                    guard st > 0 else { continue }
+                    let keep = max(0, 1 - st)
+                    let pL: Float = seg == 0 ? hi : (seg == 1 ? lo : 0)
+                    let pR: Float = seg == 2 ? hi : (seg == 3 ? lo : 0)
+                    // Coherent unit-power normalisation: ||√keep·(vL,vR) + √st·pan||² = 1 + 2√(st·keep)·(vL·pL + vR·pR).
+                    // Keeps Classic's exact L:C:R spatial ratio while preventing +3 dB coherent addition on L/R.
+                    let dot = vL[k] * pL + vR[k] * pR
+                    let invNorm2 = 1 / max(1, 1 + 2 * (st * keep).squareRoot() * dot)
+                    let steerGain = (st * invNorm2).squareRoot()
+                    let srRe = re * steerGain, srIm = im * steerGain
+                    switch seg {
+                    case 0:
+                        outRe[sl + k] += lo * srRe; outIm[sl + k] += lo * srIm
+                        outRe[ll + k] += hi * srRe; outIm[ll + k] += hi * srIm
+                        if lo != 0 { usedLeft = true }
+                    case 1:
+                        outRe[ll + k] += lo * srRe; outIm[ll + k] += lo * srIm
+                        outRe[cc + k] += hi * srRe; outIm[cc + k] += hi * srIm
+                    case 2:
+                        outRe[cc + k] += lo * srRe; outIm[cc + k] += lo * srIm
+                        outRe[rr + k] += hi * srRe; outIm[rr + k] += hi * srIm
+                    default:
+                        outRe[rr + k] += lo * srRe; outIm[rr + k] += lo * srIm
+                        outRe[sr + k] += hi * srRe; outIm[sr + k] += hi * srIm
+                        if hi != 0 { usedRight = true }
+                    }
+                    let keepScale = keep * invNorm2
+                    let al2 = gAL[k] * gAL[k], ar2 = gAR[k] * gAR[k]
+                    mL[k] = ((1 - al2) * keepScale + front2S * al2).squareRoot()
+                    mR[k] = ((1 - ar2) * keepScale + front2S * ar2).squareRoot()
+                }
+            } else {
+                for k in 1..<half where steerB[k] > 0 {
+                    let lo = cosB[k], hi = sinB[k]
+                    let re = sRe[k], im = sIm[k]
+                    switch segment[k] {
+                    case 0:
+                        outRe[sl + k] += lo * re; outIm[sl + k] += lo * im
+                        outRe[ll + k] += hi * re; outIm[ll + k] += hi * im
+                        if lo != 0 { usedLeft = true }
+                    case 1:
+                        outRe[ll + k] += lo * re; outIm[ll + k] += lo * im
+                        outRe[cc + k] += hi * re; outIm[cc + k] += hi * im
+                    case 2:
+                        outRe[cc + k] += lo * re; outIm[cc + k] += lo * im
+                        outRe[rr + k] += hi * re; outIm[rr + k] += hi * im
+                    default:
+                        outRe[rr + k] += lo * re; outIm[rr + k] += lo * im
+                        outRe[sr + k] += hi * re; outIm[sr + k] += hi * im
+                        if hi != 0 { usedRight = true }
+                    }
                 }
             }
         }
@@ -464,8 +548,8 @@ final class Upmixer {
             ambience(Slot.rtr, &ambR, scalar: 0, vector: topR)
         }
 
-        // Optional LFE: a smooth 80–160 Hz low-pass of the mono sum (a handful of bins).
-        if g.lfe {
+        // Optional LFE (Classic FFT extraction; Refined uses time-domain low-pass in runFrame).
+        if g.lfe, !refined {
             for k in 1..<half where active[k] {
                 let c = lfeCurve[k]
                 guard c > 0 else { break }

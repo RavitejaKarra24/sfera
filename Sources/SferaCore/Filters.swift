@@ -81,6 +81,56 @@ struct Biquad {
     }
 }
 
+/// Double-precision direct-form-I biquad for low-frequency filters at high sample rates
+/// (e.g. 40 Hz HP / 80 Hz LFE at 192 kHz, where Float coefficients lose pole precision).
+struct Biquad64 {
+    var b0: Double = 1, b1: Double = 0, b2: Double = 0, a1: Double = 0, a2: Double = 0
+    var x1: Double = 0, x2: Double = 0, y1: Double = 0, y2: Double = 0
+
+    init() {}
+
+    init(b0: Double, b1: Double, b2: Double, a0: Double, a1: Double, a2: Double) {
+        self.b0 = b0 / a0
+        self.b1 = b1 / a0
+        self.b2 = b2 / a0
+        self.a1 = a1 / a0
+        self.a2 = a2 / a0
+    }
+
+    @inline(__always)
+    mutating func process(_ x: Float) -> Float {
+        let xd = Double(x)
+        let y = b0 * xd + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        x2 = x1; x1 = xd
+        y2 = y1; y1 = y
+        return Float(y)
+    }
+
+    mutating func run(_ p: UnsafeMutablePointer<Float>, _ frames: Int) {
+        var f = self
+        for i in 0..<frames { p[i] = f.process(p[i]) }
+        self = f
+    }
+
+    mutating func take(_ other: Biquad64) {
+        b0 = other.b0; b1 = other.b1; b2 = other.b2; a1 = other.a1; a2 = other.a2
+    }
+
+    mutating func reset() { x1 = 0; x2 = 0; y1 = 0; y2 = 0 }
+
+    static func lowPass(_ frequency: Double, sampleRate: Double, q: Double = 0.707) -> Biquad64 {
+        let w0 = 2 * .pi * min(frequency, sampleRate * 0.49) / sampleRate
+        let alpha = sin(w0) / (2 * q), cw = cos(w0)
+        return Biquad64(b0: (1 - cw) / 2, b1: 1 - cw, b2: (1 - cw) / 2, a0: 1 + alpha, a1: -2 * cw, a2: 1 - alpha)
+    }
+
+    static func highPass(_ frequency: Double, sampleRate: Double, q: Double = 0.707) -> Biquad64 {
+        let w0 = 2 * .pi * min(frequency, sampleRate * 0.49) / sampleRate
+        let alpha = sin(w0) / (2 * q), cw = cos(w0)
+        return Biquad64(b0: (1 + cw) / 2, b1: -(1 + cw), b2: (1 + cw) / 2, a0: 1 + alpha, a1: -2 * cw, a2: 1 - alpha)
+    }
+}
+
 /// One-pole low-pass coefficient: y += c·(x − y).
 func onePoleCoefficient(_ frequency: Double, sampleRate: Double) -> Float {
     let f = min(max(frequency, 10), sampleRate * 0.49)

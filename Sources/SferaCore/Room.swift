@@ -9,10 +9,8 @@ import Foundation
 /// (RT60 0.42 s, 5.2 kHz damping, 18 ms predelay) with orthogonal L/R taps.
 /// After Jot & Chaigne 1991 and Begault 1994; not Dolby's virtual room.
 ///
-/// Two early-reflection tables share the bus and the FDN. Classic is Sfera 1.0's: its ITD
-/// uses min(θ, 90°) + sin θ, which gives the 180° back wall 0.40 ms to one ear. Refined
-/// uses the lateral angle (Woodworth, zero at 0° and 180°), and reflections from straight
-/// ahead or behind reach both ears identically.
+/// Classic's virtual room (Sfera 1.0): its ITD uses min(θ, 90°) + sin θ. Refined uses
+/// `RefinedRoom` (with its own tail and size-scaled reflections).
 final class Room {
     private static let reflections: [(azimuth: Double, delayMS: Double, gain: Float, side: Int)] = [
         (-55, 8.7, 0.62, -1),
@@ -26,7 +24,10 @@ final class Room {
     ]
     private static let fdnDelays48k = [1031, 1327, 1523, 1801, 2053, 2311, 2579, 2861]
     private static let count = 8
-    static let tables = 2
+
+    /// Bench only: silence the early reflections or the late tail.
+    var muteEarly = false
+    var muteLate = false
 
     private var hpL: Biquad, hpR: Biquad
     private let lpCoef: Float
@@ -60,35 +61,23 @@ final class Room {
         hpR = .highPass(160, sampleRate: sampleRate)
         lpCoef = onePoleCoefficient(7000, sampleRate: sampleRate)
 
-        let all = n * Self.tables
-        nearDelay = .allocate(capacity: all); farDelay = .allocate(capacity: all)
-        nearGain = .allocate(capacity: all); farGain = .allocate(capacity: all)
-        side = .allocate(capacity: all); rightIsNear = .allocate(capacity: all)
-        shadowCoef = .allocate(capacity: all); shadowState = makeBuffer(all)
+        nearDelay = .allocate(capacity: n); farDelay = .allocate(capacity: n)
+        nearGain = .allocate(capacity: n); farGain = .allocate(capacity: n)
+        side = .allocate(capacity: n); rightIsNear = .allocate(capacity: n)
+        shadowCoef = .allocate(capacity: n); shadowState = makeBuffer(n)
         let headDelay = 0.0875 / 343.0
         var longest = 0
-        for table in 0..<Self.tables {
-            for (i, r) in Self.reflections.enumerated() {
-                let j = table * n + i
-                let theta = abs(r.azimuth) * .pi / 180
-                let lateral = abs(sin(theta))
-                let itd: Double
-                if table == 0 {
-                    itd = headDelay * (min(theta, .pi / 2) + sin(theta)) * sampleRate
-                } else {
-                    let lateralAngle = asin(min(lateral, 1))
-                    itd = headDelay * (lateralAngle + lateral) * sampleRate
-                }
-                let base = Int(r.delayMS / 1000 * sampleRate)
-                let far = base + Int(itd.rounded())
-                longest = max(longest, far)
-                nearDelay[j] = base; farDelay[j] = far
-                nearGain[j] = r.gain; farGain[j] = r.gain * Float(1 - 0.45 * lateral)
-                side[j] = r.side; rightIsNear[j] = r.azimuth > 0
-                // Refined: a reflection on the median plane has no far ear (no shadow filter).
-                shadowCoef[j] = table == 1 && lateral < 1e-9 ? 1
-                    : onePoleCoefficient(18000 * pow(1800.0 / 18000.0, lateral), sampleRate: sampleRate)
-            }
+        for (i, r) in Self.reflections.enumerated() {
+            let theta = abs(r.azimuth) * .pi / 180
+            let lateral = abs(sin(theta))
+            let itd = headDelay * (min(theta, .pi / 2) + sin(theta)) * sampleRate
+            let base = Int(r.delayMS / 1000 * sampleRate)
+            let far = base + Int(itd.rounded())
+            longest = max(longest, far)
+            nearDelay[i] = base; farDelay[i] = far
+            nearGain[i] = r.gain; farGain[i] = r.gain * Float(1 - 0.45 * lateral)
+            side[i] = r.side; rightIsNear[i] = r.azimuth > 0
+            shadowCoef[i] = onePoleCoefficient(18000 * pow(1800.0 / 18000.0, lateral), sampleRate: sampleRate)
         }
         predelay = Int(0.018 * sampleRate)
         let size = nextPowerOfTwo(atLeast: max(longest, predelay) + 2)
@@ -110,10 +99,9 @@ final class Room {
         dampState = makeBuffer(n)
     }
 
-    /// Early reflections of a table: azimuth and far-ear minus near-ear delay (samples).
-    func reflectionITDs(renderer: Renderer) -> [(azimuth: Double, samples: Int)] {
-        let t = renderer == .classic ? 0 : Self.count
-        return Self.reflections.enumerated().map { i, r in (r.azimuth, farDelay[t + i] - nearDelay[t + i]) }
+    /// Early reflections: azimuth and far-ear minus near-ear delay (samples).
+    func reflectionITDs() -> [(azimuth: Double, samples: Int)] {
+        Self.reflections.enumerated().map { i, r in (r.azimuth, farDelay[i] - nearDelay[i]) }
     }
 
     deinit {
@@ -126,7 +114,7 @@ final class Room {
     func reset() {
         hpL.reset(); hpR.reset()
         lpL = 0; lpR = 0
-        vDSP_vclr(shadowState, 1, vDSP_Length(Self.count * Self.tables))
+        vDSP_vclr(shadowState, 1, vDSP_Length(Self.count))
         vDSP_vclr(dampState, 1, vDSP_Length(Self.count))
         vDSP_vclr(busL, 1, vDSP_Length(historyMask + 1))
         vDSP_vclr(busR, 1, vDSP_Length(historyMask + 1))
@@ -138,23 +126,22 @@ final class Room {
     }
 
     /// Adds the room response to `outL`/`outR` for `frames` samples of send input.
-    /// `renderer` picks the early-reflection table.
     func process(sendL: UnsafePointer<Float>, sendR: UnsafePointer<Float>,
-                 addingTo outL: UnsafeMutablePointer<Float>, _ outR: UnsafeMutablePointer<Float>, frames: Int,
-                 renderer: Renderer = .classic) {
+                 addingTo outL: UnsafeMutablePointer<Float>, _ outR: UnsafeMutablePointer<Float>, frames: Int) {
+        guard frames > 0 else { return }
         let mask = historyMask
         var hl = hpL, hr = hpR
         var ll = lpL, lr = lpR
         let lc = lpCoef, dc = dampCoef
         let busL = self.busL, busR = self.busR
-        let t = renderer == .classic ? 0 : Self.count
-        let nearDelay = self.nearDelay + t, farDelay = self.farDelay + t
-        let nearGain = self.nearGain + t, farGain = self.farGain + t
-        let side = self.side + t, rightIsNear = self.rightIsNear + t
-        let shadowCoef = self.shadowCoef + t, shadowState = self.shadowState + t
+        let nearDelay = self.nearDelay, farDelay = self.farDelay
+        let nearGain = self.nearGain, farGain = self.farGain
+        let side = self.side, rightIsNear = self.rightIsNear
+        let shadowCoef = self.shadowCoef, shadowState = self.shadowState
         let lines = self.lines, heads = self.heads, lineLength = self.lineLength
         let feedback = self.feedback, damp = self.dampState
         let norm = self.norm, lateGain = self.lateGain, predelay = self.predelay
+        let emitEarly = !muteEarly, emitLate = !muteLate
         var w = writeIndex
 
         @inline(__always) func write(_ j: Int, _ mixed: Float, _ input: Float) {
@@ -185,12 +172,14 @@ final class Room {
                 }
                 shadowState[j] += shadowCoef[j] * (xf - shadowState[j])
                 let shadowed = shadowState[j]
-                if rightIsNear[j] {
-                    r += xn * nearGain[j]
-                    l += shadowed * farGain[j]
-                } else {
-                    l += xn * nearGain[j]
-                    r += shadowed * farGain[j]
+                if emitEarly {
+                    if rightIsNear[j] {
+                        r += xn * nearGain[j]
+                        l += shadowed * farGain[j]
+                    } else {
+                        l += xn * nearGain[j]
+                        r += shadowed * farGain[j]
+                    }
                 }
             }
 
@@ -199,8 +188,10 @@ final class Room {
             let inR = busR[(w - predelay) & mask]
             let s0 = lines[0][heads[0]], s1 = lines[1][heads[1]], s2 = lines[2][heads[2]], s3 = lines[3][heads[3]]
             let s4 = lines[4][heads[4]], s5 = lines[5][heads[5]], s6 = lines[6][heads[6]], s7 = lines[7][heads[7]]
-            l += (s0 + s1 + s2 + s3 - s4 - s5 - s6 - s7) * lateGain
-            r += (s0 - s1 + s2 - s3 + s4 - s5 + s6 - s7) * lateGain
+            if emitLate {
+                l += (s0 + s1 + s2 + s3 - s4 - s5 - s6 - s7) * lateGain
+                r += (s0 - s1 + s2 - s3 + s4 - s5 + s6 - s7) * lateGain
+            }
             let a0 = s0 + s1, a1 = s0 - s1, a2 = s2 + s3, a3 = s2 - s3
             let a4 = s4 + s5, a5 = s4 - s5, a6 = s6 + s7, a7 = s6 - s7
             let b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3

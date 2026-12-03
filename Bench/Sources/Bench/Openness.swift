@@ -21,7 +21,8 @@ func iacc(_ l: [Float], _ r: [Float], _ range: Range<Int>) -> Double {
     let a = range.lowerBound, b = min(range.upperBound, l.count, r.count)
     var el = 0.0, er = 0.0
     for i in a..<b { el += Double(l[i]) * Double(l[i]); er += Double(r[i]) * Double(r[i]) }
-    guard el > 0, er > 0 else { return 0 }
+    // Silent or non-finite responses must fail openness gates instead of reading as 0 (maximally open).
+    guard el.isFinite, er.isFinite, el > 1e-12, er > 1e-12 else { return .nan }
     var best = 0.0
     l.withUnsafeBufferPointer { lp in
         r.withUnsafeBufferPointer { rp in
@@ -57,7 +58,7 @@ func opennessSuite() {
             let r = total(Diagnostics.roomResponse(speaker: s, renderer: .refined, room: room(size), seconds: 0.5))
             let ri = iacc(r[0], r[1], window)
             row += String(format: "%.2f%@", ri, size == .large ? "" : "/")
-            if ri > ci + margin { worse.append(String(format: "%@ %@ %.2f vs %.2f", "\(s)", size.label, ri, ci)) }
+            if !ci.isFinite || !ri.isFinite || ri > ci + margin { worse.append(String(format: "%@ %@ %.2f vs %.2f", "\(s)", size.label, ri, ci)) }
         }
         rows.append(row)
     }
@@ -67,7 +68,7 @@ func opennessSuite() {
 
     // 2. The room on its own: early reflections (0–80 ms) clearly different at the two ears,
     //    and a tail (80–500 ms) at least as diffuse as Classic's.
-    var earlyWorst = 0.0, earlyWho = "", tailWorse: [String] = []
+    var earlyWorst = 0.0, earlyWho = "", earlyInvalid = false, tailWorse: [String] = []
     var earlyLine = "    room alone, 0–80 ms, Medium:", tailLine = "    room alone, 80–500 ms, Medium:"
     let earlyRange = 0..<Int(0.08 * rate), tailRange = Int(0.08 * rate)..<Int(0.5 * rate)
     for s in [Speaker.c, .l, .lss, .lrs, .ltf, .ltr, .cts] {
@@ -75,8 +76,9 @@ func opennessSuite() {
         for size in RoomSize.allCases {
             let r = Diagnostics.roomResponse(speaker: s, renderer: .refined, room: room(size), seconds: 0.5).room
             let e = iacc(r[0], r[1], earlyRange), t = iacc(r[0], r[1], tailRange), ct = iacc(c[0], c[1], tailRange)
-            if e > earlyWorst { earlyWorst = e; earlyWho = "\(s) \(size.label)" }
-            if t > ct + tailMargin { tailWorse.append(String(format: "%@ %@ %.2f vs %.2f", "\(s)", size.label, t, ct)) }
+            if !e.isFinite { earlyInvalid = true; earlyWho = "\(s) \(size.label) (silent/NaN)" }
+            else if e > earlyWorst { earlyWorst = e; earlyWho = "\(s) \(size.label)" }
+            if !t.isFinite || !ct.isFinite || t > ct + tailMargin { tailWorse.append(String(format: "%@ %@ %.2f vs %.2f", "\(s)", size.label, t, ct)) }
             if size == .medium {
                 earlyLine += String(format: "  %@ %.2f→%.2f", "\(s)".uppercased(), iacc(c[0], c[1], earlyRange), e)
                 tailLine += String(format: "  %@ %.2f→%.2f", "\(s)".uppercased(), ct, t)
@@ -84,7 +86,7 @@ func opennessSuite() {
         }
     }
     print(earlyLine); print(tailLine)
-    expect("early reflections differ at the two ears (IACC ≤ 0.35)", earlyWorst <= 0.35,
+    expect("early reflections differ at the two ears (IACC ≤ 0.35)", !earlyInvalid && earlyWorst <= 0.35,
            String(format: "highest %.2f (%@); the first Refined room: 0.93–0.99", earlyWorst, earlyWho))
     expect("tail at least as diffuse as Classic's", tailWorse.isEmpty, tailWorse.isEmpty ? "7 speakers × 3 sizes" : tailWorse.joined(separator: "; "))
 
@@ -117,7 +119,7 @@ func opennessSuite() {
             let out = rewrite(channels: 2, settings: s)([l, r])
             let ri = iacc(out.l, out.r, measure)
             line += String(format: " %@ %.2f", size.label, ri)
-            if ri > ci + margin { bad.append(String(format: "%@ %.2f", size.label, ri)) }
+            if !ci.isFinite || !ri.isFinite || ri > ci + margin { bad.append(String(format: "%@ %.2f", size.label, ri)) }
         }
         print(line)
         expect("stereo \(name): IACC ≤ Classic's", bad.isEmpty, bad.isEmpty ? String(format: "classic %.2f", ci) : bad.joined(separator: ", "))

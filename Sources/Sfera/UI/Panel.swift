@@ -42,7 +42,8 @@ private struct MainPage: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
 
-            SoundField(mode: fieldMode, activeChannels: model.activeChannels, level: model.level)
+            SoundField(mode: fieldMode, activeChannels: model.activeChannels, level: model.level,
+                       generateLFE: model.settings.upmix.generateLFE)
                 .frame(width: 236, height: 236)
                 .padding(.top, 6)
                 .animation(.easeOut(duration: 0.3), value: model.activeChannels)
@@ -81,6 +82,7 @@ private struct MainPage: View {
                               selection: Binding(get: { model.settings.renderMode }, set: { model.settings.renderMode = $0 }),
                               height: 28)
                 }
+                .opacity(model.settings.spatial ? 1 : 0.55)
             }
             .padding(.horizontal, 16)
             .padding(.top, 16)
@@ -111,7 +113,7 @@ private struct MainPage: View {
                 Text("Spatial audio for headphones").font(.system(size: 10.5)).foregroundStyle(Theme.tertiary)
             }
             Spacer()
-            Switch(isOn: Binding(get: { model.wantsOn }, set: { model.setOn($0) }))
+            Switch(isOn: Binding(get: { model.wantsOn }, set: { model.setOn($0) }), label: "Spatial audio")
                 .help(model.wantsOn ? "Stop listening and give the Mac's sound back" : "Spatialise everything the Mac plays")
         }
     }
@@ -128,31 +130,34 @@ private struct RouteLine: View {
     let model: Controller
 
     var body: some View {
-        if let note = model.routeNote {
-            HStack(spacing: 7) {
-                Image(systemName: model.routeNeedsAttention ? "exclamationmark.circle.fill" : "headphones")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(model.routeNeedsAttention ? Theme.amber : Theme.tertiary)
-                Text(note)
-                    .font(.system(size: 11))
-                    .foregroundStyle(model.routeNeedsAttention ? Theme.amber.opacity(0.9) : Theme.tertiary)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                if model.loopbackName == nil {
-                    GetBlackHole(size: 11)
+        VStack(alignment: .leading, spacing: 6) {
+            if let note = model.routeNote {
+                HStack(spacing: 7) {
+                    Image(systemName: model.routeNeedsAttention ? "exclamationmark.circle.fill" : "headphones")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(model.routeNeedsAttention ? Theme.amber : Theme.tertiary)
+                    Text(note)
+                        .font(.system(size: 11))
+                        .foregroundStyle(model.routeNeedsAttention ? Theme.amber.opacity(0.9) : Theme.tertiary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    if model.loopbackName == nil {
+                        GetBlackHole(size: 11)
+                    }
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(model.routeNeedsAttention ? Theme.amber.opacity(0.08) : Color.white.opacity(0.03)))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(model.routeNeedsAttention ? Theme.amber.opacity(0.08) : Color.white.opacity(0.03)))
-        } else if let error = model.errorMessage {
-            Text(error)
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.amber)
-                .fixedSize(horizontal: false, vertical: true)
+            if let error = model.errorMessage {
+                Text(error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
@@ -306,7 +311,7 @@ private struct SettingsPage: View {
                         TuningSlider(title: "Surround", value: binding(\.upmix.surround))
                         TuningSlider(title: "Height", value: binding(\.upmix.height))
                         SettingRow(title: "Bass to LFE", caption: "Low-passed mono bass on its own channel") {
-                            Switch(isOn: binding(\.upmix.generateLFE), size: 0.85)
+                            Switch(isOn: binding(\.upmix.generateLFE), label: "Bass to LFE", size: 0.85)
                         }
                     }
                 }
@@ -325,7 +330,8 @@ private struct SettingsPage: View {
                             if model.loopbackName == nil {
                                 GetBlackHole(size: 12)
                             } else {
-                                Switch(isOn: Binding(get: { model.useLoopback }, set: { model.useLoopback = $0 }), size: 0.85)
+                                Switch(isOn: Binding(get: { model.useLoopback }, set: { model.useLoopback = $0 }),
+                                       label: "Surround via BlackHole", size: 0.85)
                             }
                         }
                     }
@@ -337,10 +343,18 @@ private struct SettingsPage: View {
                 Card {
                     VStack(spacing: 12) {
                         SettingRow(title: "Listen when Sfera opens") {
-                            Switch(isOn: Binding(get: { model.listenOnLaunch }, set: { model.listenOnLaunch = $0 }), size: 0.85)
+                            Switch(isOn: Binding(get: { model.listenOnLaunch }, set: { model.listenOnLaunch = $0 }),
+                                   label: "Listen when Sfera opens", size: 0.85)
                         }
                         SettingRow(title: "Open at login") {
-                            Switch(isOn: Binding(get: { model.openAtLogin }, set: { model.openAtLogin = $0 }), size: 0.85)
+                            Switch(isOn: Binding(get: { model.openAtLogin }, set: { model.openAtLogin = $0 }),
+                                   label: "Open at login", size: 0.85)
+                        }
+                        if let loginError = model.loginErrorMessage {
+                            Text(loginError)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Theme.amber)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }

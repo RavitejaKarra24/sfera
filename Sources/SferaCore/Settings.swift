@@ -98,16 +98,17 @@ public struct RoomSettings: Codable, Sendable, Hashable {
 
     public static let decayRange = 0.25...1.2
     public static let levelRange = -12.0...6.0
+    public static let bassRange = 0.0...1.0
 
     public init() {}
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         size = (try? c.decodeIfPresent(RoomSize.self, forKey: .size)) ?? .medium
-        decay = try c.decodeIfPresent(Double.self, forKey: .decay) ?? 0.45
-        early = try c.decodeIfPresent(Double.self, forKey: .early) ?? 0
-        late = try c.decodeIfPresent(Double.self, forKey: .late) ?? 0
-        bass = try c.decodeIfPresent(Double.self, forKey: .bass) ?? 0.25
+        decay = clampSetting(try c.decodeIfPresent(Double.self, forKey: .decay), to: Self.decayRange, fallback: 0.45)
+        early = clampSetting(try c.decodeIfPresent(Double.self, forKey: .early), to: Self.levelRange, fallback: 0)
+        late = clampSetting(try c.decodeIfPresent(Double.self, forKey: .late), to: Self.levelRange, fallback: 0)
+        bass = clampSetting(try c.decodeIfPresent(Double.self, forKey: .bass), to: Self.bassRange, fallback: 0.25)
     }
 }
 
@@ -124,14 +125,16 @@ public struct UpmixSettings: Codable, Sendable, Hashable {
     /// Derive a low-passed LFE channel (off: L/R/C already carry the bass).
     public var generateLFE: Bool = false
 
+    public static let unitRange = 0.0...1.0
+
     public init() {}
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        centerExtraction = try c.decodeIfPresent(Double.self, forKey: .centerExtraction) ?? 0.75
-        width = try c.decodeIfPresent(Double.self, forKey: .width) ?? 0.3
-        surround = try c.decodeIfPresent(Double.self, forKey: .surround) ?? 0.75
-        height = try c.decodeIfPresent(Double.self, forKey: .height) ?? 0.6
+        centerExtraction = clampSetting(try c.decodeIfPresent(Double.self, forKey: .centerExtraction), to: Self.unitRange, fallback: 0.75)
+        width = clampSetting(try c.decodeIfPresent(Double.self, forKey: .width), to: Self.unitRange, fallback: 0.3)
+        surround = clampSetting(try c.decodeIfPresent(Double.self, forKey: .surround), to: Self.unitRange, fallback: 0.75)
+        height = clampSetting(try c.decodeIfPresent(Double.self, forKey: .height), to: Self.unitRange, fallback: 0.6)
         generateLFE = try c.decodeIfPresent(Bool.self, forKey: .generateLFE) ?? false
     }
 }
@@ -149,6 +152,8 @@ public struct LiveSettings: Codable, Sendable, Hashable {
     public var room = RoomSettings()
     public var outputGainDB: Double = 0
 
+    public static let outputGainRange = -12.0...6.0
+
     public init() {}
 
     public init(from decoder: Decoder) throws {
@@ -158,11 +163,17 @@ public struct LiveSettings: Codable, Sendable, Hashable {
         renderMode = (try? c.decodeIfPresent(RoomMode.self, forKey: .renderMode)) ?? .mid
         renderer = (try? c.decodeIfPresent(Renderer.self, forKey: .renderer)) ?? .classic
         room = (try? c.decodeIfPresent(RoomSettings.self, forKey: .room)) ?? RoomSettings()
-        outputGainDB = try c.decodeIfPresent(Double.self, forKey: .outputGainDB) ?? 0
+        outputGainDB = clampSetting(try c.decodeIfPresent(Double.self, forKey: .outputGainDB), to: Self.outputGainRange, fallback: 0)
     }
+}
+
+private func clampSetting(_ value: Double?, to range: ClosedRange<Double>, fallback: Double) -> Double {
+    guard let value, value.isFinite else { return fallback }
+    return min(max(value, range.lowerBound), range.upperBound)
 }
 
 @inline(__always)
 func dbToGain(_ db: Double) -> Float {
-    db <= -120 ? 0 : Float(pow(10.0, db / 20.0))
+    guard db.isFinite else { return db < 0 ? 0 : 1 }
+    return db <= -120 ? 0 : Float(pow(10.0, min(db, 24.0) / 20.0))
 }

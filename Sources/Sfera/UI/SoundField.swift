@@ -13,6 +13,7 @@ struct SoundField: View {
     /// Bit i = loopback channel i is active (native mode).
     let activeChannels: UInt32
     let level: Float
+    var generateLFE: Bool = false
 
     private static let upmixSpeakers: Set<Speaker> = [.l, .r, .c, .lss, .rss, .lrs, .rrs, .ltf, .rtf, .ltr, .rtr]
 
@@ -84,10 +85,12 @@ struct SoundField: View {
                 }
             }
 
-            // LFE: a short bar behind the head.
-            let lfeLit = mode == .native && activeChannels & Speaker.lfe.bit != 0
+            // LFE: a short bar behind the head (teal for native LFE, violet for generated upmix LFE).
+            let nativeLFE = mode == .native && activeChannels & Speaker.lfe.bit != 0
+            let upmixLFE = mode == .upmix && generateLFE
             let bar = Path(roundedRect: CGRect(x: c.x - 9, y: c.y + 22, width: 18, height: 3), cornerRadius: 1.5)
-            context.fill(bar, with: .color(lfeLit ? Theme.teal.opacity(0.8) : .white.opacity(0.08)))
+            let lfeColor: Color = nativeLFE ? Theme.teal.opacity(0.8) : (upmixLFE ? Theme.violet.opacity(0.8) : .white.opacity(0.08))
+            context.fill(bar, with: .color(lfeColor))
 
             // The listener (front is up).
             let head = CGRect(x: c.x - 11, y: c.y - 12.5, width: 22, height: 25)
@@ -114,7 +117,7 @@ struct SoundField: View {
         switch mode {
         case .off: "Sound field, off"
         case .native: "Sound field: \(Layout.describe(activeChannels: activeChannels)) channels around you"
-        case .upmix: "Sound field: stereo upmixed to 7.0.4 around you"
+        case .upmix: "Sound field: stereo upmixed to \(generateLFE ? "7.1.4" : "7.0.4") around you"
         case .original: "Sound field: original stereo"
         }
     }

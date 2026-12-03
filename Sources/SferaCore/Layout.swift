@@ -50,4 +50,15 @@ public enum Layout {
         if any([.c, .lfe]) { return "3.1" }
         return "Stereo"
     }
+
+    /// Bed description matching the active speaker groups (e.g. "9.1.6 bed", "7.1.4 bed", "5.1.2 bed", "5.1 bed").
+    public static func describeBed(activeChannels mask: UInt32) -> String {
+        func any(_ s: [Speaker]) -> Bool { s.contains { mask & $0.bit != 0 } }
+        let hasHeights = any([.ltf, .rtf, .ltr, .rtr, .cts, .cfh])
+        guard hasHeights else { return "\(describe(activeChannels: mask)) bed" }
+        let ear: Int = any([.lw, .rw]) ? 9 : any([.lrs, .rrs]) ? 7 : any([.lss, .rss]) ? 5 : 3
+        let lfe = (mask & Speaker.lfe.bit != 0) ? 1 : 0
+        let heights: Int = any([.cts, .cfh]) ? 6 : any([.ltr, .rtr]) ? 4 : 2
+        return "\(ear).\(lfe).\(heights) bed"
+    }
 }

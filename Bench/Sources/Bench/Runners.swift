@@ -42,30 +42,43 @@ struct Blocks {
 }
 
 /// Feeds `input` through a processor block by block. Channels the input lacks are silent.
+/// Scheduled `changes` split blocks at their exact sample so changes aren't block-quantized
+/// and multiple changes in one block are applied in order.
 func run(inputs: [UnsafeMutablePointer<Float>], blocks: Blocks, input: [[Float]],
+         changes: [Change] = [], apply: ((SferaCore.LiveSettings) -> Void)? = nil,
          process: (Int, UnsafeMutablePointer<Float>, UnsafeMutablePointer<Float>) -> Void) -> Render {
     let frames = input[0].count
     var outL = [Float](repeating: 0, count: frames), outR = outL
     let tl = UnsafeMutablePointer<Float>.allocate(capacity: blocks.maxFrames)
     let tr = UnsafeMutablePointer<Float>.allocate(capacity: blocks.maxFrames)
     defer { tl.deallocate(); tr.deallocate() }
+    let sorted = changes.sorted { $0.frame < $1.frame }
+    var nextChange = 0
     var elapsed = 0.0
     var pos = 0, k = 0
     while pos < frames {
-        let count = min(blocks.size(k), frames - pos)
+        let blockEnd = min(pos + blocks.size(k), frames)
         k += 1
-        for (ch, p) in inputs.enumerated() {
-            if ch < input.count {
-                input[ch].withUnsafeBufferPointer { src in p.update(from: src.baseAddress!.advanced(by: pos), count: count) }
-            } else {
-                p.update(repeating: 0, count: count)
+        while pos < blockEnd {
+            while nextChange < sorted.count && sorted[nextChange].frame <= pos {
+                apply?(sorted[nextChange].settings)
+                nextChange += 1
             }
+            let stopAt = (nextChange < sorted.count && sorted[nextChange].frame < blockEnd) ? sorted[nextChange].frame : blockEnd
+            let count = stopAt - pos
+            for (ch, p) in inputs.enumerated() {
+                if ch < input.count {
+                    input[ch].withUnsafeBufferPointer { src in p.update(from: src.baseAddress!.advanced(by: pos), count: count) }
+                } else {
+                    p.update(repeating: 0, count: count)
+                }
+            }
+            let t0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            process(count, tl, tr)
+            elapsed += Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - t0) / 1e9
+            for i in 0..<count { outL[pos + i] = tl[i]; outR[pos + i] = tr[i] }
+            pos += count
         }
-        let t0 = DispatchTime.now().uptimeNanoseconds
-        process(count, tl, tr)
-        elapsed += Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
-        for i in 0..<count { outL[pos + i] = tl[i]; outR[pos + i] = tr[i] }
-        pos += count
     }
     return Render(l: outL, r: outR, seconds: elapsed)
 }
@@ -79,11 +92,8 @@ func rewrite(channels: Int, settings: SferaCore.LiveSettings, rate: Double = 480
     let all = (change.map { [$0] } ?? []) + changes
     return { input in
         let p = SferaCore.Spatializer(sampleRate: rate, channels: channels, settings: settings, maxFrames: blocks.maxFrames)
-        var done = 0
-        return run(inputs: p.inputs, blocks: blocks, input: input) { n, l, r in
-            for c in all where done <= c.frame && done + n > c.frame { p.update(c.settings) }
+        return run(inputs: p.inputs, blocks: blocks, input: input, changes: all, apply: { p.update($0) }) { n, l, r in
             p.process(frames: n, outL: l, outR: r)
-            done += n
         }
     }
 }
@@ -102,11 +112,8 @@ func classic(channels: Int, settings: SferaCore.LiveSettings, rate: Double = 480
     return { input in
         let p = ClassicCore.Spatializer(sampleRate: rate, channels: channels, settings: classicSettings(settings),
                                         maxFrames: blocks.maxFrames)
-        var done = 0
-        return run(inputs: p.inputs, blocks: blocks, input: input) { n, l, r in
-            for c in all where done <= c.frame && done + n > c.frame { p.update(classicSettings(c.settings)) }
+        return run(inputs: p.inputs, blocks: blocks, input: input, changes: all, apply: { p.update(classicSettings($0)) }) { n, l, r in
             p.process(frames: n, outL: l, outR: r)
-            done += n
         }
     }
 }
@@ -124,17 +131,15 @@ func legacySettings(_ s: SferaCore.LiveSettings) -> LegacyCore.LiveSettings {
 }
 
 func legacy(channels: Int, settings: SferaCore.LiveSettings, change: Change? = nil) -> Runner {
-    { input in
+    let all = change.map { [$0] } ?? []
+    return { input in
         let ls = legacySettings(settings)
         let block = Blocks.fixed(512)
         let p: any LiveProcessor = channels > 2
             ? AdaptiveSpatializer(sampleRate: 48000, inputLayout: SpatialDiagnostics.loopbackLayout, settings: ls, maxFrames: block.maxFrames)
             : LiveSpatializer(sampleRate: 48000, inputLayout: .stereo, settings: ls, maxFrames: block.maxFrames)
-        var done = 0
-        return run(inputs: p.inputs, blocks: block, input: input) { n, l, r in
-            if let change, done <= change.frame, done + n > change.frame { p.update(legacySettings(change.settings)) }
+        return run(inputs: p.inputs, blocks: block, input: input, changes: all, apply: { p.update(legacySettings($0)) }) { n, l, r in
             p.process(frames: n, outL: l, outR: r)
-            done += n
         }
     }
 }

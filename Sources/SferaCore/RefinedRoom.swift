@@ -67,7 +67,7 @@ final class RefinedRoom {
 
     // MARK: Late tail
 
-    private let inputHP: UnsafeMutablePointer<Biquad>
+    private let inputHP: UnsafeMutablePointer<Biquad64>
     private var bassAmount = -1.0
     private let inputLPCoef: Float
     private var inputLPL: Float = 0, inputLPR: Float = 0
@@ -94,12 +94,27 @@ final class RefinedRoom {
     private var glide: Double = 1
     private let glideStepPerFrame: Double
     private var decay = -1.0
+    /// Loop-filter designs for `designedDecay`, every size (see `designDecay`). The
+    /// Spatializer designs them off the audio thread and hands them over with the settings.
+    private let designs: UnsafeMutablePointer<Float>
+    private var designedDecay = -1.0
 
     // MARK: Levels (glide per block)
 
     /// Bench only: silence the early reflections or the tail (from the start).
-    var muteEarly = false { didSet { earlyGain = muteEarly ? 0 : earlyGain } }
-    var muteLate = false { didSet { lateGain = muteLate ? 0 : lateGain } }
+    var muteEarly = false {
+        didSet {
+            earlyTarget = muteEarly ? 0 : unmutedEarlyTarget
+            earlyGain = earlyTarget
+        }
+    }
+    var muteLate = false {
+        didSet {
+            lateTarget = muteLate ? 0 : unmutedLateTarget
+            lateGain = lateTarget
+        }
+    }
+    private var unmutedEarlyTarget: Float = 1, unmutedLateTarget: Float = 1
     private var earlyGain: Float = 1, lateGain: Float = 1
     private var earlyTarget: Float = 1, lateTarget: Float = 1
 
@@ -160,6 +175,7 @@ final class RefinedRoom {
         toLow = .allocate(capacity: 8); toLow.initialize(repeating: Shelf(), count: 8)
         fromHigh = .allocate(capacity: 8); fromHigh.initialize(repeating: Shelf(), count: 8)
         toHigh = .allocate(capacity: 8); toHigh.initialize(repeating: Shelf(), count: 8)
+        designs = makeBuffer(Self.designCount)
         glideStepPerFrame = 1 / (0.1 * sampleRate)
         let pre = nextPowerOfTwo(atLeast: Int(0.004 * largest * sampleRate) + 2)
         predelayMask = pre - 1
@@ -182,7 +198,7 @@ final class RefinedRoom {
     }
 
     deinit {
-        for p in [busL, busR, shadowState, nearGain, farGain, shadowCoef, midGain, fromGain, toGain] + predelayLine { p.deallocate() }
+        for p in [busL, busR, shadowState, nearGain, farGain, shadowCoef, midGain, fromGain, toGain, designs] + predelayLine { p.deallocate() }
         nearDelay.deallocate(); farDelay.deallocate(); side.deallocate(); rightIsNear.deallocate()
         for j in 0..<8 { lines[j].deallocate() }
         for k in 0..<(4 * Self.chains) { diffusers[k].deallocate() }
@@ -197,8 +213,7 @@ final class RefinedRoom {
     func configure(size: RoomSize) {
         sizeIndex = RoomSize.allCases.firstIndex(of: size)!
         let scale = Self.tailScale[sizeIndex]
-        let rateScale = sampleRate / 48000
-        for j in 0..<8 { lineLength[j] = min(lineCapacity[j], max(64, Int(Double(Self.fdnDelays48k[j]) * scale * rateScale))) }
+        for j in 0..<8 { lineLength[j] = min(lineCapacity[j], Self.lineLength(j, size: sizeIndex, sampleRate: sampleRate)) }
         for chain in 0..<Self.chains {
             for (k, ms) in Self.diffuserMS[chain].enumerated() {
                 diffuserLength[chain * 4 + k] = min(diffuserMax[chain * 4 + k], max(1, Int(ms / 1000 * scale * sampleRate)))
@@ -209,58 +224,118 @@ final class RefinedRoom {
         reset()
     }
 
-    /// Decay, levels and bass. Cheap when nothing changed.
+    /// Decay, levels and bass. Cheap when nothing changed, and allocation-free. A decay that
+    /// `load` hasn't supplied a design for is designed here (offline callers; the audio
+    /// thread always gets its designs from `load`).
     func tune(_ r: RoomSettings) {
         let levels = RoomSettings.levelRange
-        earlyTarget = muteEarly ? 0 : Self.earlyNorm[sizeIndex] * dbToGain(min(max(r.early, levels.lowerBound), levels.upperBound))
-        lateTarget = muteLate ? 0 : Self.lateNorm[sizeIndex] * dbToGain(min(max(r.late, levels.lowerBound), levels.upperBound))
-        let t = min(max(r.decay, RoomSettings.decayRange.lowerBound), RoomSettings.decayRange.upperBound)
+        unmutedEarlyTarget = Self.earlyNorm[sizeIndex] * dbToGain(min(max(r.early, levels.lowerBound), levels.upperBound))
+        unmutedLateTarget = Self.lateNorm[sizeIndex] * dbToGain(min(max(r.late, levels.lowerBound), levels.upperBound))
+        earlyTarget = muteEarly ? 0 : unmutedEarlyTarget
+        lateTarget = muteLate ? 0 : unmutedLateTarget
+        let t = Self.clampedDecay(r.decay)
         if t != decay {
+            if t != designedDecay {
+                Self.designDecay(t, sampleRate: sampleRate, into: designs)
+                designedDecay = t
+            }
             let first = decay < 0
             decay = t
+            let table = designs + sizeIndex * 8 * Self.designStride
             for j in 0..<8 {
                 fromGain[j] = midGain[j]; fromLow[j].take(lowShelf[j]); fromHigh[j].take(highShelf[j])
-                designLine(j, decay: t)
+                let p = table + j * Self.designStride
+                toGain[j] = p[0]
+                toLow[j].b0 = p[1]; toLow[j].b1 = p[2]; toLow[j].a1 = p[3]
+                toHigh[j].b0 = p[4]; toHigh[j].b1 = p[5]; toHigh[j].a1 = p[6]
             }
             glide = 0
-            if first { applyGlide(1) }      // a new room starts at its design
+            if first {
+                applyGlide(1)      // a new room starts at its design
+                earlyGain = earlyTarget
+                lateGain = lateTarget
+            }
         }
         let bass = min(max(r.bass, 0), 1)
         if bass != bassAmount {
             bassAmount = bass
-            let hp = Biquad.highPass(160 * pow(40.0 / 160.0, bass), sampleRate: sampleRate)
-            for k in 0..<2 { inputHP[k].b0 = hp.b0; inputHP[k].b1 = hp.b1; inputHP[k].b2 = hp.b2; inputHP[k].a1 = hp.a1; inputHP[k].a2 = hp.a2 }
+            let hp = Biquad64.highPass(160 * pow(40.0 / 160.0, bass), sampleRate: sampleRate)
+            for k in 0..<2 { inputHP[k].take(hp) }
+        }
+    }
+
+    /// Installs designs made by `designDecay` (a copy into preallocated memory: audio-thread safe).
+    func load(designs source: UnsafePointer<Float>, decay t: Double) {
+        designs.update(from: source, count: Self.designCount)
+        designedDecay = t
+    }
+
+    /// Floats per line in a design table: mid gain, low shelf b0 b1 a1, high shelf b0 b1 a1.
+    static let designStride = 7
+    /// A design table holds every size's eight lines, so a size change needs no new design.
+    static let designCount = RoomSize.allCases.count * 8 * designStride
+
+    /// The decay the room actually uses for a setting (NaN or out of range clamps to a usable one).
+    static func clampedDecay(_ decay: Double) -> Double {
+        guard decay.isFinite else { return RoomSettings().decay }
+        return min(max(decay, RoomSettings.decayRange.lowerBound), RoomSettings.decayRange.upperBound)
+    }
+
+    /// FDN line `j`'s length in samples for a size.
+    private static func lineLength(_ j: Int, size: Int, sampleRate: Double) -> Int {
+        max(64, Int(Double(fdnDelays48k[j]) * tailScale[size] * (sampleRate / 48000)))
+    }
+
+    /// Designs the loop filters for decay `t` (already clamped) for every size and line into
+    /// `out` (`designCount` floats). Allocation-free, but iterative: keep it off the audio thread.
+    static func designDecay(_ t: Double, sampleRate: Double, into out: UnsafeMutablePointer<Float>) {
+        let capacityScale = tailScale.max()!
+        for size in 0..<RoomSize.allCases.count {
+            for j in 0..<8 {
+                let capacity = Int(Double(fdnDelays48k[j]) * capacityScale * (sampleRate / 48000)) + 1
+                let length = min(capacity, lineLength(j, size: size, sampleRate: sampleRate))
+                let (gain, lo, hi) = designLine(length: Double(length), decay: t, sampleRate: sampleRate)
+                let p = out + (size * 8 + j) * designStride
+                p[0] = gain
+                p[1] = lo.b0; p[2] = lo.b1; p[3] = lo.a1
+                p[4] = hi.b0; p[5] = hi.b1; p[6] = hi.a1
+            }
         }
     }
 
     /// Decay targets: bass (100 Hz) 1.3×, treble (8 kHz) 0.4× the mid (1 kHz) decay.
-    private static let decayShape: [(frequency: Double, factor: Double)] = [(100, 1.3), (1000, 1), (8000, 0.4)]
+    private static let lowF = 100.0, midF = 1000.0, highF = 8000.0
+    private static let lowFactor = 1.3, midFactor = 1.0, highFactor = 0.4
 
     /// Per-line loss: mid gain × low shelf (220 Hz) × high shelf (3 kHz). The first-order
     /// shelves overlap, so the three gains are solved together (a few correction passes,
     /// each gain mostly owns its own band) until the line's loss in dB at 100 Hz, 1 kHz and
-    /// 8 kHz is −60·d/(fs·T) for the target decay T there.
-    private func designLine(_ j: Int, decay t: Double) {
-        let d = Double(lineLength[j])
-        let target = Self.decayShape.map { -60 * d / (sampleRate * t * $0.factor) }
-        var lowDB = target[0] - target[1], midDB = target[1], highDB = target[2] - target[1]
-        func design() -> (Shelf, Shelf) {
-            (Shelf(low: true, frequency: 220, gain: pow(10, lowDB / 20), sampleRate: sampleRate),
-             Shelf(low: false, frequency: 3000, gain: pow(10, highDB / 20), sampleRate: sampleRate))
-        }
+    /// 8 kHz is −60·d/(fs·T) for the target decay T there. Scalars only: nothing allocates.
+    private static func designLine(length d: Double, decay t: Double, sampleRate: Double) -> (Float, Shelf, Shelf) {
+        let targetLow = -60 * d / (sampleRate * t * lowFactor)
+        let targetMid = -60 * d / (sampleRate * t * midFactor)
+        let targetHigh = -60 * d / (sampleRate * t * highFactor)
+        var lowDB = targetLow - targetMid, midDB = targetMid, highDB = targetHigh - targetMid
         for _ in 0..<12 {
-            let (lo, hi) = design()
-            let got = Self.decayShape.map {
-                midDB + 20 * log10(lo.magnitude(at: $0.frequency, sampleRate: sampleRate) * hi.magnitude(at: $0.frequency, sampleRate: sampleRate))
-            }
-            lowDB += target[0] - got[0]
-            midDB += target[1] - got[1]
-            highDB += target[2] - got[2]
+            let (lo, hi) = shelves(lowDB: lowDB, highDB: highDB, sampleRate: sampleRate)
+            let gotLow = midDB + lossDB(lo, hi, at: lowF, sampleRate: sampleRate)
+            let gotMid = midDB + lossDB(lo, hi, at: midF, sampleRate: sampleRate)
+            let gotHigh = midDB + lossDB(lo, hi, at: highF, sampleRate: sampleRate)
+            lowDB += targetLow - gotLow
+            midDB += targetMid - gotMid
+            highDB += targetHigh - gotHigh
         }
-        let (lo, hi) = design()
-        toGain[j] = Float(pow(10, midDB / 20))
-        toLow[j].take(lo)
-        toHigh[j].take(hi)
+        let (lo, hi) = shelves(lowDB: lowDB, highDB: highDB, sampleRate: sampleRate)
+        return (Float(pow(10, midDB / 20)), lo, hi)
+    }
+
+    private static func shelves(lowDB: Double, highDB: Double, sampleRate: Double) -> (Shelf, Shelf) {
+        (Shelf(low: true, frequency: 220, gain: pow(10, lowDB / 20), sampleRate: sampleRate),
+         Shelf(low: false, frequency: 3000, gain: pow(10, highDB / 20), sampleRate: sampleRate))
+    }
+
+    private static func lossDB(_ lo: Shelf, _ hi: Shelf, at frequency: Double, sampleRate: Double) -> Double {
+        20 * log10(lo.magnitude(at: frequency, sampleRate: sampleRate) * hi.magnitude(at: frequency, sampleRate: sampleRate))
     }
 
     /// Loop filters at `fraction` of the way from the old design to the new one.
@@ -299,10 +374,17 @@ final class RefinedRoom {
         return (0..<Self.count).map { (nearDelay[t + $0], farDelay[t + $0]) }
     }
 
+    /// Early reflections (bench): azimuth and far-ear minus near-ear delay in samples.
+    func reflectionITDs(size: RoomSize = .medium) -> [(azimuth: Double, samples: Int)] {
+        let t = RoomSize.allCases.firstIndex(of: size)! * Self.count
+        return Self.reflections.enumerated().map { i, r in (r.azimuth, farDelay[t + i] - nearDelay[t + i]) }
+    }
+
     /// Adds the room to `outL/outR`. `sendL/sendR` is the lateral send bus; `lfe` (optional)
     /// feeds the tail only.
     func process(sendL: UnsafePointer<Float>, sendR: UnsafePointer<Float>, lfe: UnsafePointer<Float>?,
                  addingTo outL: UnsafeMutablePointer<Float>, _ outR: UnsafeMutablePointer<Float>, frames: Int) {
+        guard frames > 0 else { return }
         if glide < 1 { applyGlide(glide + Double(frames) * glideStepPerFrame) }
         let t = sizeIndex * Self.count
         let nearDelay = self.nearDelay + t, farDelay = self.farDelay + t

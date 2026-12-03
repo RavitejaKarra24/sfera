@@ -20,13 +20,28 @@ final class Session: @unchecked Sendable {
     enum Failure: LocalizedError {
         case coreAudio(String, OSStatus)
         case noChannels
+        case sampleRate(Double)
 
         var errorDescription: String? {
             switch self {
             case .coreAudio(let step, let status): "Couldn't \(step) (Core Audio error \(status))."
             case .noChannels: "The source offered no input channels."
+            case .sampleRate(let rate): rate > 0 ? "The output reported an unusable sample rate (\(rate) Hz)." : "Couldn't read the output's sample rate."
             }
         }
+
+        /// Rates the DSP is built for (every filter, delay and FFT is designed from it).
+        static let usableRates = 8000.0...768_000.0
+    }
+
+    /// Device properties mutated when opening a loopback session, so they can be restored
+    /// on open failure or when Sfera hands the route back.
+    struct DeviceProperties: Sendable {
+        let outputUID: String
+        let outputRate: Double?
+        let loopbackUID: String
+        let loopbackRate: Double?
+        let loopbackLayout: LoopbackLayout.Saved?
     }
 
     /// Everything the IOProc touches, owned by the IOProc block.
@@ -38,6 +53,7 @@ final class Session: @unchecked Sendable {
         /// Aggregate output streams that belong to the headphones.
         let outputStreams: Int
         let callbacks = Atomic<Int>(0)
+        let droppedOutputs = Atomic<Int>(0)
         let overloads = Atomic<Int>(0)
         let outL: UnsafeMutablePointer<Float>, outR: UnsafeMutablePointer<Float>
         var probe: ProbeRecorder?
@@ -54,48 +70,102 @@ final class Session: @unchecked Sendable {
         deinit { outL.deallocate(); outR.deallocate() }
 
         func render(input: UnsafePointer<AudioBufferList>, output: UnsafeMutablePointer<AudioBufferList>) {
-            callbacks.add(1, ordering: .relaxed)
             var one: Float = 1
             let ins = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
             let outs = UnsafeMutableAudioBufferListPointer(output)
-            guard outs.count > 0, let first = outs[0].mData?.assumingMemoryBound(to: Float.self) else { return }
-            let outStride = Int(max(1, outs[0].mNumberChannels))
-            let total = Int(outs[0].mDataByteSize) / (outStride * MemoryLayout<Float>.size)
+            let bytes = MemoryLayout<Float>.size
 
-            // Source buffer: usually one interleaved stream.
-            var src: UnsafeMutablePointer<Float>?
-            var srcStride = 1, srcFrames = 0
-            if ins.count > inputStream, let data = ins[inputStream].mData {
-                src = data.assumingMemoryBound(to: Float.self)
-                srcStride = Int(max(1, ins[inputStream].mNumberChannels))
-                srcFrames = Int(ins[inputStream].mDataByteSize) / (srcStride * MemoryLayout<Float>.size)
+            // Never echo anything back into the loopback (even if headphone buffers are missing).
+            func zeroLoopbackOutputs() {
+                if outs.count > outputStreams {
+                    for i in outputStreams..<outs.count {
+                        if let d = outs[i].mData { memset(d, 0, Int(outs[i].mDataByteSize)) }
+                    }
+                }
             }
-            // A second non-interleaved stream carries R when the source is planar.
-            var planarRight: UnsafeMutablePointer<Float>?
-            if srcStride == 1, ins.count > inputStream + 1 {
-                planarRight = ins[inputStream + 1].mData?.assumingMemoryBound(to: Float.self)
+
+            // Locate usable headphone output stream(s) within 0..<min(outputStreams, outs.count).
+            let outLimit = min(outputStreams, outs.count)
+            var first: UnsafeMutablePointer<Float>?
+            var outStride = 1, total = 0, firstIndex = -1
+            for i in 0..<outLimit {
+                if let d = outs[i].mData {
+                    let stride = Int(max(1, outs[i].mNumberChannels))
+                    let frames = Int(outs[i].mDataByteSize) / (stride * bytes)
+                    if frames > 0 {
+                        first = d.assumingMemoryBound(to: Float.self)
+                        outStride = stride
+                        total = frames
+                        firstIndex = i
+                        break
+                    }
+                }
+            }
+            guard let first, total > 0 else {
+                droppedOutputs.add(1, ordering: .relaxed)
+                zeroLoopbackOutputs()
+                return
+            }
+
+            // Planar headphones: R goes to the next usable headphone output stream, within its own size.
+            var outRight: UnsafeMutablePointer<Float>?
+            var outRightStride = 1, outRightFrames = 0
+            if outStride == 1, firstIndex + 1 < outLimit {
+                for i in (firstIndex + 1)..<outLimit {
+                    if let d = outs[i].mData {
+                        let stride = Int(max(1, outs[i].mNumberChannels))
+                        let frames = Int(outs[i].mDataByteSize) / (stride * bytes)
+                        if frames > 0 {
+                            outRight = d.assumingMemoryBound(to: Float.self)
+                            outRightStride = stride
+                            outRightFrames = frames
+                            break
+                        }
+                    }
+                }
             }
 
             let sp = spatializer
             var done = 0
             while done < total {
                 let n = min(total - done, sp.maxFrames)
-                for ch in 0..<channels {
-                    let dst = sp.inputs[ch]
-                    if let src, done + n <= srcFrames {
-                        if ch < srcStride {
-                            vDSP_vsmul(src + (done * srcStride + ch), srcStride, &one, dst, 1, vDSP_Length(n))
-                        } else if ch == 1, let planarRight {
-                            dst.update(from: planarRight + done, count: n)
-                        } else if ch == 1 {
-                            dst.update(from: sp.inputs[0], count: n)     // mono → both sides
-                        } else {
-                            vDSP_vclr(dst, 1, vDSP_Length(n))
+
+                // Map every source stream starting at `inputStream` sequentially across 0..<channels.
+                // Handles 1 interleaved stream, planar mono streams, or multi-stream stereo/surround.
+                var ch = 0
+                var totalSourceChannels = 0
+                if inputStream < ins.count {
+                    for s in inputStream..<ins.count {
+                        let streamChannels = Int(ins[s].mNumberChannels)
+                        guard streamChannels > 0 else { continue }
+                        totalSourceChannels += streamChannels
+                        let data = ins[s].mData?.assumingMemoryBound(to: Float.self)
+                        let streamFrames = data == nil ? 0 : Int(ins[s].mDataByteSize) / (streamChannels * bytes)
+                        let have = data == nil ? 0 : min(n, max(0, streamFrames - done))
+                        for c in 0..<streamChannels {
+                            guard ch < channels else { break }
+                            let dst = sp.inputs[ch]
+                            if let data, have > 0 {
+                                vDSP_vsmul(data + (done * streamChannels + c), streamChannels, &one, dst, 1, vDSP_Length(have))
+                                if have < n { vDSP_vclr(dst + have, 1, vDSP_Length(n - have)) }
+                            } else {
+                                vDSP_vclr(dst, 1, vDSP_Length(n))
+                            }
+                            ch += 1
                         }
-                    } else {
-                        vDSP_vclr(dst, 1, vDSP_Length(n))
+                        if ch >= channels { break }
                     }
                 }
+                if totalSourceChannels == 1, channels >= 2 {
+                    // True mono source → duplicate into R so stereo upmix stays centred.
+                    sp.inputs[1].update(from: sp.inputs[0], count: n)
+                    ch = max(ch, 2)
+                }
+                while ch < channels {
+                    vDSP_vclr(sp.inputs[ch], 1, vDSP_Length(n))
+                    ch += 1
+                }
+
                 probe?.record(sp.inputs, frames: n)
                 sp.process(frames: n, outL: outL, outR: outR)
 
@@ -105,19 +175,20 @@ final class Session: @unchecked Sendable {
                     if outStride > 2 { vDSP_vclr(base, 1, vDSP_Length(n * outStride)) }
                     vDSP_vsmul(outL, 1, &one, base, outStride, vDSP_Length(n))
                     vDSP_vsmul(outR, 1, &one, base + 1, outStride, vDSP_Length(n))
-                } else if outputStreams >= 2, let right = outs[1].mData?.assumingMemoryBound(to: Float.self) {
+                } else if let outRight {
                     base.update(from: outL, count: n)
-                    (right + done).update(from: outR, count: n)
+                    let room = min(n, max(0, outRightFrames - done))
+                    if room > 0 {
+                        vDSP_vsmul(outR, 1, &one, outRight + done * outRightStride, outRightStride, vDSP_Length(room))
+                    }
                 } else {
                     var half: Float = 0.5
                     vDSP_vasm(outL, 1, outR, 1, &half, base, 1, vDSP_Length(n))
                 }
                 done += n
             }
-            // Never echo anything back into the loopback.
-            if outs.count > outputStreams {
-                for i in outputStreams..<outs.count { if let d = outs[i].mData { memset(d, 0, Int(outs[i].mDataByteSize)) } }
-            }
+            zeroLoopbackOutputs()
+            callbacks.add(1, ordering: .relaxed)
         }
     }
 
@@ -125,8 +196,14 @@ final class Session: @unchecked Sendable {
     let output: AudioDeviceID
     let sampleRate: Double
     let channels: Int
+    /// Properties of shared devices before this session mutated them (loopback only).
+    let priorProperties: DeviceProperties?
+    /// True if disabling unused IOProc streams failed (e.g. headset mic or loopback echo stream).
+    private(set) var streamUsageWarning = false
     var spatializer: Spatializer { engine.spatializer }
     var callbacks: Int { engine.callbacks.load(ordering: .relaxed) }
+    /// Callbacks where Core Audio delivered no usable headphone output buffer.
+    var droppedOutputs: Int { engine.droppedOutputs.load(ordering: .relaxed) }
     /// IO deadlines the aggregate missed (each one is a dropout).
     var overloads: Int { engine.overloads.load(ordering: .relaxed) }
     /// Which device's clock drives the session (for the log).
@@ -151,18 +228,61 @@ final class Session: @unchecked Sendable {
         var channels = 2
         var tap = AudioObjectID(kAudioObjectUnknown)
         var clock = Devices.name(output)
+        var capturedProps: DeviceProperties?
+
+        func rollbackProperties() {
+            guard let p = capturedProps else { return }
+            Self.restoreDeviceProperties(p)
+        }
 
         switch source {
         case .loopback(let loop):
             channels = min(Layout.loopback.count, Devices.channels(loop, scope: kAudioObjectPropertyScopeInput))
             guard channels >= 2, let loopUID = Devices.uid(loop) else { throw Failure.noChannels }
-            LoopbackLayout.install(on: loop)
+            let prevOutRate = Devices.nominalRate(output)
+            let prevLoopRate = Devices.nominalRate(loop)
+            let prevLayout = channels >= 6 ? LoopbackLayout.capture(from: loop) : nil
+            var changedLayout: LoopbackLayout.Saved?
+            if channels >= 6 {
+                if LoopbackLayout.install(on: loop) {
+                    changedLayout = prevLayout
+                } else {
+                    Log.write(.route, "warning: couldn't install preferred multichannel layout on \(Devices.name(loop))")
+                }
+            }
             // Same nominal rate on both, so the aggregate only corrects clock drift. Follow
             // the player's rate when the headphones can.
-            let wanted = Devices.nominalRate(loop)
-            let rate = wanted > 0 && Devices.supports(rate: wanted, device: output) ? wanted : Devices.nominalRate(output)
-            Devices.setNominalRate(rate, device: output)
-            Devices.setNominalRate(rate, device: loop)
+            let wanted = prevLoopRate
+            let targetRate = wanted > 0 && Devices.supports(rate: wanted, device: output) ? wanted : prevOutRate
+            var changedOutRate: Double?
+            var changedLoopRate: Double?
+            if targetRate > 0 {
+                if abs(prevOutRate - targetRate) >= 0.5 {
+                    if Devices.setNominalRate(targetRate, device: output) {
+                        changedOutRate = prevOutRate > 0 ? prevOutRate : nil
+                    } else {
+                        Log.write(.route, "warning: couldn't set \(Devices.name(output)) rate to \(Int(targetRate)) Hz (remains \(Int(Devices.nominalRate(output))) Hz)")
+                    }
+                }
+                let actualOutRate = Devices.nominalRate(output)
+                let matchRate = actualOutRate > 0 ? actualOutRate : targetRate
+                if abs(Devices.nominalRate(loop) - matchRate) >= 0.5 {
+                    if Devices.setNominalRate(matchRate, device: loop) {
+                        changedLoopRate = prevLoopRate > 0 ? prevLoopRate : nil
+                    } else {
+                        Log.write(.route, "warning: couldn't match \(Devices.name(loop)) rate to \(Int(matchRate)) Hz (remains \(Int(Devices.nominalRate(loop))) Hz)")
+                    }
+                }
+                let finalOut = Devices.nominalRate(output), finalLoop = Devices.nominalRate(loop)
+                if finalOut > 0, finalLoop > 0, abs(finalOut - finalLoop) >= 0.5 {
+                    Log.write(.route, "warning: rate mismatch after setup (\(Devices.name(loop)) \(Int(finalLoop)) Hz vs \(Devices.name(output)) \(Int(finalOut)) Hz)")
+                }
+            }
+            if changedOutRate != nil || changedLoopRate != nil || changedLayout != nil {
+                capturedProps = DeviceProperties(outputUID: outputUID, outputRate: changedOutRate,
+                                                 loopbackUID: loopUID, loopbackRate: changedLoopRate,
+                                                 loopbackLayout: changedLayout)
+            }
             aggregate[kAudioAggregateDeviceNameKey] = "Sfera"
             aggregate[kAudioAggregateDeviceUIDKey] = "dev.sfera.session.\(UUID().uuidString)"
             // Who clocks the session. A wired DAC does (its output is never resampled) and
@@ -179,8 +299,14 @@ final class Session: @unchecked Sendable {
             ]
 
         case .tap:
-            let own = Devices.processObject(pid: getpid())
-            let description = CATapDescription(stereoGlobalTapButExcludeProcesses: own == kAudioObjectUnknown ? [] : [own])
+            // Never create a global muting tap without excluding Sfera itself, or Sfera
+            // would mute or recirculate its own output.
+            let (own, pidStatus) = Devices.processObject(pid: getpid())
+            guard pidStatus == noErr, own != kAudioObjectUnknown else {
+                let err = pidStatus != noErr ? pidStatus : OSStatus(kAudioHardwareBadObjectError)
+                throw Failure.coreAudio("identify Sfera for the audio tap", err)
+            }
+            let description = CATapDescription(stereoGlobalTapButExcludeProcesses: [own])
             description.name = "Sfera"
             description.uuid = UUID()
             description.isPrivate = true
@@ -202,11 +328,23 @@ final class Session: @unchecked Sendable {
         let created = AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &device)
         guard created == noErr else {
             if tap != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tap) }
+            rollbackProperties()
             throw Failure.coreAudio("create Sfera's audio device", created)
+        }
+        // Read once: a second query could fail where the first succeeded. A zero or absurd
+        // rate would turn every filter coefficient into NaN/Inf, so refuse to start instead.
+        let aggregateRate = Devices.nominalRate(device)
+        let rate = aggregateRate > 0 ? aggregateRate : Devices.nominalRate(output)
+        guard Failure.usableRates.contains(rate) else {
+            AudioHardwareDestroyAggregateDevice(device)
+            if tap != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tap) }
+            rollbackProperties()
+            throw Failure.sampleRate(rate)
         }
         self.channels = channels
         clockedBy = clock
-        sampleRate = Devices.nominalRate(device) > 0 ? Devices.nominalRate(device) : Devices.nominalRate(output)
+        sampleRate = rate
+        priorProperties = capturedProps
         tapID = tap
         aggregateID = device
 
@@ -225,14 +363,37 @@ final class Session: @unchecked Sendable {
         do {
             guard status == noErr, let proc else { throw Failure.coreAudio("attach to the audio device", status) }
             procID = proc
-            Self.setStreamUsage(device, proc: proc, scope: kAudioObjectPropertyScopeInput) { $0 >= skipIn }
-            Self.setStreamUsage(device, proc: proc, scope: kAudioObjectPropertyScopeOutput) { $0 < ownOut }
+            let inStatus = Self.setStreamUsage(device, proc: proc, scope: kAudioObjectPropertyScopeInput) { $0 >= skipIn }
+            if inStatus != noErr {
+                streamUsageWarning = true
+                Log.write(.health, "warning: couldn't disable unused input streams on aggregate (Core Audio error \(inStatus)); headset mic may stay open")
+            }
+            let outStatus = Self.setStreamUsage(device, proc: proc, scope: kAudioObjectPropertyScopeOutput) { $0 < ownOut }
+            if outStatus != noErr {
+                streamUsageWarning = true
+                Log.write(.health, "warning: couldn't disable loopback output streams on aggregate (Core Audio error \(outStatus))")
+            }
             let started = AudioDeviceStart(device, proc)
             guard started == noErr else { throw Failure.coreAudio("start playing", started) }
             overloadListener = Devices.onOverload(device) { [engine] in engine.overloads.add(1, ordering: .relaxed) }
         } catch {
             teardown()
+            rollbackProperties()
             throw error
+        }
+    }
+
+    static func restoreDeviceProperties(_ props: DeviceProperties) {
+        if let outRate = props.outputRate, let out = Devices.device(uid: props.outputUID) {
+            _ = Devices.setNominalRate(outRate, device: out)
+        }
+        if let loop = Devices.device(uid: props.loopbackUID), Devices.otherCapturers(of: loop).isEmpty {
+            if let loopRate = props.loopbackRate {
+                _ = Devices.setNominalRate(loopRate, device: loop)
+            }
+            if let layout = props.loopbackLayout {
+                _ = LoopbackLayout.restore(layout, on: loop)
+            }
         }
     }
 
@@ -261,10 +422,11 @@ final class Session: @unchecked Sendable {
 
     /// Switches streams on or off for this IOProc only (kAudioDevicePropertyIOProcStreamUsage),
     /// so unused hardware inputs never start and nothing is written to the loopback.
+    @discardableResult
     private static func setStreamUsage(_ device: AudioObjectID, proc: AudioDeviceIOProcID,
-                                       scope: AudioObjectPropertyScope, on: (Int) -> Bool) {
+                                       scope: AudioObjectPropertyScope, on: (Int) -> Bool) -> OSStatus {
         let total = Devices.streamCount(device, scope: scope)
-        guard total > 0, (0..<total).contains(where: { !on($0) }) else { return }
+        guard total > 0, (0..<total).contains(where: { !on($0) }) else { return noErr }
         var address = Devices.address(kAudioDevicePropertyIOProcStreamUsage, scope)
         let size = MemoryLayout<AudioHardwareIOProcStreamUsage>.size + max(0, total - 1) * MemoryLayout<UInt32>.size
         let raw = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: MemoryLayout<AudioHardwareIOProcStreamUsage>.alignment)
@@ -276,7 +438,7 @@ final class Session: @unchecked Sendable {
         let flags = raw.advanced(by: MemoryLayout<AudioHardwareIOProcStreamUsage>.offset(of: \.mStreamIsOn)!)
             .assumingMemoryBound(to: UInt32.self)
         for i in 0..<total { flags[i] = on(i) ? 1 : 0 }
-        AudioObjectSetPropertyData(device, &address, 0, nil, UInt32(size), raw)
+        return AudioObjectSetPropertyData(device, &address, 0, nil, UInt32(size), raw)
     }
 }
 
